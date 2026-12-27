@@ -449,6 +449,16 @@ static uint32_t pack_d32_clear(float v) {
     return f32_bits(v);
 }
 
+static uint32_t pack_d16_unorm_clear(float v) {
+    if (!(v > 0.0f)) return 0u;
+    if (v >= 1.0f) return 0xFFFFu;
+    return (uint32_t)(v * 65535.0f + 0.5f);
+}
+
+static uint32_t pack_d16_a2d_clear(float v) {
+    return f32_bits((float)pack_d16_unorm_clear(v) / 65535.0f);
+}
+
 static bool chip_id_supported(uint64_t chip_id) {
     return chip_id == 0u ||
            chip_id == NMV2_A830_CHIP_ID ||
@@ -935,21 +945,11 @@ static nmv2_status_t emit_shader_const_ranges(nmv2_pm4_stream_t *stream,
     if (shader->driver_params_words > 0u && draw) {
         if (!emitted_dp_from_ubo) {
             uint32_t dp_vec4s = (shader->driver_params_words + 3u) / 4u;
-            if (dp_vec4s > 4u) {
+            if (dp_vec4s > 10u) {
                 return NMV2_ERR_CAPACITY;
             }
-            uint32_t dp[16];
-            memset(dp, 0, sizeof(dp));
-            dp[0] = draw->indexed ? (uint32_t)draw->base_vertex : draw->vertex_start;
-            dp[1] = draw->base_instance;
-            dp[2] = 0u; /* draw_id */
-            dp[3] = draw->indexed ? 0xFFFFFFFFu : 0u;
-            if (dp_vec4s >= 2u) {
-                dp[4] = f32_bits((float)(draw->viewport.width * 0.5));
-                dp[5] = f32_bits((float)(draw->viewport.height * 0.5));
-                dp[6] = f32_bits((float)draw->viewport.origin_x);
-                dp[7] = f32_bits((float)draw->viewport.origin_y);
-            }
+            uint32_t dp[40];
+            fill_vs_driver_params(draw, dp);
             nmv2_status_t st = emit_const_load_direct(stream, shader->stage,
                                                       shader->driver_params_vec4_offset,
                                                       dp_vec4s, dp);
@@ -1543,6 +1543,15 @@ nmv2_status_t nmv2_a830_map_pixel_format(uint32_t pixel_format, nmv2_a830_format
         out_info->a2d_out_type = NMV2_OUTPUT_IFMT_2D_FLOAT;
         out_info->bpp = 16u;
         out_info->is_float = true;
+        return NMV2_OK;
+
+    case NMV2_FMT_DEPTH16_UNORM:
+        out_info->fmt = NMV2_FMT6_16_UNORM;
+        out_info->swap = NMV2_SWAP_WZYX;
+        out_info->r2d_ifmt = NMV2_R2D_FLOAT32;
+        out_info->a2d_out_type = NMV2_OUTPUT_IFMT_2D_FLOAT;
+        out_info->bpp = 2u;
+        out_info->is_depth = true;
         return NMV2_OK;
 
     case NMV2_FMT_DEPTH32_FLOAT:
@@ -4161,7 +4170,12 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             nmv2_rect_t area = { 0u, 0u, desc->render_width, desc->render_height };
             if (area.width > desc->depth_surface.width) area.width = desc->depth_surface.width;
             if (area.height > desc->depth_surface.height) area.height = desc->depth_surface.height;
-            uint32_t dclear[4] = { pack_d32_clear((float)desc->clear_depth), 0u, 0u, 0u };
+            uint32_t dclear[4] = {
+                (desc->depth_surface.format == NMV2_FMT_DEPTH16_UNORM)
+                    ? pack_d16_a2d_clear((float)desc->clear_depth)
+                    : pack_d32_clear((float)desc->clear_depth),
+                0u, 0u, 0u
+            };
             st = emit_clear_2d_raw(stream, &desc->depth_surface, &dinfo, &area, dclear);
             if (st != NMV2_OK) return st;
         }
@@ -4372,8 +4386,12 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         uint32_t z_arr = depth_has_backing
                              ? (uint32_t)(((uint64_t)desc->depth_surface.stride_bytes * (uint64_t)z_ah) >> 6)
                              : 0u;
+        enum nmv2_a6xx_depth_format dfmt =
+            (desc->depth_surface.format == NMV2_FMT_DEPTH16_UNORM)
+                ? NMV2_DEPTH6_16
+                : NMV2_DEPTH6_32;
         uint32_t d_regs[6] = {
-            (uint32_t)NMV2_DEPTH6_32 | (((uint32_t)dtile & 0x3u) << 5),
+            (uint32_t)dfmt | (((uint32_t)dtile & 0x3u) << 5),
             z_pitch,
             z_arr,
             (uint32_t)(zva & 0xFFFFFFFFu),
@@ -4382,7 +4400,24 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         };
         st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_DEPTH_BUFFER_INFO, d_regs, 6u);
         if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO, NMV2_DEPTH6_32);
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO, (uint32_t)dfmt);
+        if (st != NMV2_OK) return st;
+    } else if (stencil_present) {
+        /* Adreno A6xx/A7xx/A8xx implements standalone S8_UINT as Z32_S8 minus the Z32 plane
+         * (Mesa Turnip tu_util.h:378 / tu_cmd_buffer.cc:777-806, Freedreno fd6_gmem.cc:149-163).
+         * Emitting DEPTH6_NONE disables the hardware ZS stage and bypasses stencil test/writes. */
+        uint32_t d_regs[6] = {
+            (uint32_t)NMV2_DEPTH6_32 | (((uint32_t)NMV2_TILE6_3 & 0x3u) << 5),
+            0u,
+            0u,
+            0u,
+            0u,
+            use_gmem ? plan->stencil_gmem_offset : 0u
+        };
+        st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_DEPTH_BUFFER_INFO, d_regs, 6u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO,
+                               (uint32_t)NMV2_DEPTH6_32);
         if (st != NMV2_OK) return st;
     } else {
         uint32_t dz[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
@@ -4482,7 +4517,12 @@ gmem_tile_clear_load:
             enum nmv2_a3xx_msaa_samples dmsaa = map_msaa_samples_u32(
                 desc->depth_surface.sample_count ? desc->depth_surface.sample_count : eff_samples);
             if (desc->depth_load_action == NMV2_LOAD_CLEAR) {
-                uint32_t ddw[4] = { pack_d32_clear((float)desc->clear_depth), 0u, 0u, 0u };
+                uint32_t ddw[4] = {
+                    (desc->depth_surface.format == NMV2_FMT_DEPTH16_UNORM)
+                        ? pack_d16_unorm_clear((float)desc->clear_depth)
+                        : pack_d32_clear((float)desc->clear_depth),
+                    0u, 0u, 0u
+                };
                 st = emit_rb_resolve_attachment(stream, NMV2_BLIT_EVENT_CLEAR,
                                                 depth_has_backing ? &desc->depth_surface : NULL, &dinfo,
                                                 plan->depth_gmem_offset, dmsaa,
@@ -5177,7 +5217,14 @@ static nmv2_status_t emit_draw_depth_stencil_state(nmv2_pm4_stream_t *stream,
                                                    const nmv2_draw_desc_t *draw,
                                                    bool extra_late_z) {
     const nmv2_depth_stencil_desc_t *ds = &draw->depth_stencil;
-    bool late_z = (draw->fs && draw->fs->writes_pos) || extra_late_z;
+    /* Mesa Turnip tu_cmd_buffer.cc:8017-8028 / Freedreno fd6_emit.cc:88-90:
+     * stencil-only draws (e.g. standalone S8_UINT) require LATE_Z when FS is active,
+     * while FS-bypass (draw->fs == NULL) requires EARLY_Z. */
+    bool stencil_only = (ds->stencil_test_enable != 0u) &&
+                        (ds->depth_test_enable == 0u) &&
+                        (ds->depth_write_enable == 0u);
+    bool late_z = (draw->fs != NULL) &&
+                  (draw->fs->writes_pos || extra_late_z || stencil_only);
     bool ds_active = (ds->depth_test_enable != 0u) ||
                      (ds->depth_write_enable != 0u) ||
                      (ds->stencil_test_enable != 0u);
@@ -5241,8 +5288,12 @@ static nmv2_status_t emit_draw_depth_stencil_state(nmv2_pm4_stream_t *stream,
                        zfunc != NMV2_FUNC_NEVER &&
                        zfunc != NMV2_FUNC_ALWAYS) ? 1u : 0u;
 
-    /* Preserve A8XX O_DEPTH_01_CLAMP_EN (bit 8) and Z_CLAMP_ENABLE (bit 5) */
-    uint32_t rb_depth = nmv2_a8xx_rb_depth_cntl(z_test, z_write, zfunc, 1u, z_read, 0u, 1u);
+    /* Preserve A8XX O_DEPTH_01_CLAMP_EN (bit 8) and Z_CLAMP_ENABLE (bit 5) when depth is active;
+     * for stencil-only draws emit RB_DEPTH_CNTL=0 (Turnip tu_pipeline.cc:3733) so hardware never
+     * touches the dummy Z32 plane bound for standalone S8_UINT. */
+    uint32_t rb_depth = (z_test || z_write)
+                            ? nmv2_a8xx_rb_depth_cntl(z_test, z_write, zfunc, 1u, z_read, 0u, 1u)
+                            : 0u;
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_DEPTH_CNTL, rb_depth);
     if (st != NMV2_OK) return st;
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_DEPTH_CNTL,

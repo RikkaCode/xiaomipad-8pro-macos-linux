@@ -23933,8 +23933,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
 
     if (hasExistingError) {
-        if (commitRc == NM_V2_OK) commitRc = NM_V2_ERR_UNSUPPORTED;
         NMV2_LOCK(self) {
+            if (commitRc == NM_V2_OK) {
+                commitRc = (_error && _error.code != NM_V2_OK)
+                    ? (int32_t)_error.code
+                    : NM_V2_ERR_UNSUPPORTED;
+            }
             _kernelEndTime = nm_v2_uptime_sec();
             _gpuStartTime = _kernelEndTime;
             _status = MTLCommandBufferStatusError;
@@ -26423,6 +26427,11 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
          destinationSlice:destinationSlice destinationLevel:destinationLevel
         destinationOrigin:destinationOrigin];
 }
+static inline NSUInteger nm_v2_align_extent_to_block(NSUInteger extent, uint32_t blockDim) {
+    if (blockDim <= 1u) return extent;
+    const uint64_t b = (uint64_t)blockDim;
+    return (NSUInteger)((((uint64_t)extent + b - 1ULL) / b) * b);
+}
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
             sourceSlice:(NSUInteger)sourceSlice
             sourceLevel:(NSUInteger)sourceLevel
@@ -26436,11 +26445,19 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
         for (NSUInteger l = 0; l < levelCount; ++l) {
             const NSUInteger srcLvl = sourceLevel + l;
             const NSUInteger dstLvl = destinationLevel + l;
-            const NSUInteger lw = (sourceTexture.width >> srcLvl) ? (sourceTexture.width >> srcLvl) : 1;
-            const NSUInteger lh = (sourceTexture.height >> srcLvl) ? (sourceTexture.height >> srcLvl) : 1;
-            const NSUInteger ld = (sourceTexture.textureType == MTLTextureType3D)
+            const NSUInteger slw = (sourceTexture.width >> srcLvl) ? (sourceTexture.width >> srcLvl) : 1;
+            const NSUInteger slh = (sourceTexture.height >> srcLvl) ? (sourceTexture.height >> srcLvl) : 1;
+            const NSUInteger sld = (sourceTexture.textureType == MTLTextureType3D)
                 ? ((sourceTexture.depth >> srcLvl) ? (sourceTexture.depth >> srcLvl) : 1)
                 : 1;
+            const NSUInteger dlw = (destinationTexture.width >> dstLvl) ? (destinationTexture.width >> dstLvl) : 1;
+            const NSUInteger dlh = (destinationTexture.height >> dstLvl) ? (destinationTexture.height >> dstLvl) : 1;
+            const NSUInteger dld = (destinationTexture.textureType == MTLTextureType3D)
+                ? ((destinationTexture.depth >> dstLvl) ? (destinationTexture.depth >> dstLvl) : 1)
+                : 1;
+            const NSUInteger lw = (slw < dlw) ? slw : dlw;
+            const NSUInteger lh = (slh < dlh) ? slh : dlh;
+            const NSUInteger ld = (sld < dld) ? sld : dld;
             [self copyFromTexture:sourceTexture
                       sourceSlice:(sourceSlice + s)
                       sourceLevel:srcLvl
@@ -26457,7 +26474,43 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     if (!sourceTexture || !destinationTexture) return;
     const NSUInteger sLevels = sourceTexture.mipmapLevelCount ? sourceTexture.mipmapLevelCount : 1;
     const NSUInteger dLevels = destinationTexture.mipmapLevelCount ? destinationTexture.mipmapLevelCount : 1;
-    const NSUInteger levels = (sLevels < dLevels) ? sLevels : dLevels;
+    const NSUInteger sW = sourceTexture.width ? sourceTexture.width : 1;
+    const NSUInteger sH = sourceTexture.height ? sourceTexture.height : 1;
+    const NSUInteger sD = (sourceTexture.textureType == MTLTextureType3D && sourceTexture.depth) ? sourceTexture.depth : 1;
+    const NSUInteger dW = destinationTexture.width ? destinationTexture.width : 1;
+    const NSUInteger dH = destinationTexture.height ? destinationTexture.height : 1;
+    const NSUInteger dD = (destinationTexture.textureType == MTLTextureType3D && destinationTexture.depth) ? destinationTexture.depth : 1;
+    NSUInteger srcStartLevel = 0;
+    NSUInteger dstStartLevel = 0;
+    if (sW != dW || sH != dH || sD != dD) {
+        if (sW >= dW && sH >= dH && sD >= dD) {
+            for (NSUInteger k = 1; k <= sLevels && k < 32; ++k) {
+                const NSUInteger swk = (sW >> k) ? (sW >> k) : 1;
+                const NSUInteger shk = (sH >> k) ? (sH >> k) : 1;
+                const NSUInteger sdk = (sourceTexture.textureType == MTLTextureType3D)
+                    ? ((sD >> k) ? (sD >> k) : 1) : 1;
+                if (swk == dW && shk == dH && sdk == dD) {
+                    srcStartLevel = k;
+                    break;
+                }
+            }
+        } else if (dW >= sW && dH >= sH && dD >= sD) {
+            for (NSUInteger k = 1; k <= dLevels && k < 32; ++k) {
+                const NSUInteger dwk = (dW >> k) ? (dW >> k) : 1;
+                const NSUInteger dhk = (dH >> k) ? (dH >> k) : 1;
+                const NSUInteger ddk = (destinationTexture.textureType == MTLTextureType3D)
+                    ? ((dD >> k) ? (dD >> k) : 1) : 1;
+                if (dwk == sW && dhk == sH && ddk == sD) {
+                    dstStartLevel = k;
+                    break;
+                }
+            }
+        }
+    }
+    if (srcStartLevel >= sLevels || dstStartLevel >= dLevels) return;
+    const NSUInteger remS = sLevels - srcStartLevel;
+    const NSUInteger remD = dLevels - dstStartLevel;
+    const NSUInteger levels = (remS < remD) ? remS : remD;
     // D2-P0.5: Cube / CubeArray textures have 6 * arrayLength slices, not arrayLength!
     const NSUInteger sFaces =
         (sourceTexture.textureType == MTLTextureTypeCube || sourceTexture.textureType == MTLTextureTypeCubeArray) ? 6 : 1;
@@ -26466,8 +26519,8 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     const NSUInteger sSlices = (sourceTexture.arrayLength ? sourceTexture.arrayLength : 1) * sFaces;
     const NSUInteger dSlices = (destinationTexture.arrayLength ? destinationTexture.arrayLength : 1) * dFaces;
     const NSUInteger slices = (sSlices < dSlices) ? sSlices : dSlices;
-    [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0
-                toTexture:destinationTexture destinationSlice:0 destinationLevel:0
+    [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:srcStartLevel
+                toTexture:destinationTexture destinationSlice:0 destinationLevel:dstStartLevel
                sliceCount:slices levelCount:levels];
 }
 - (void)endEncoding {}
@@ -26698,6 +26751,12 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
         destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
         destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y) {
+        nm_v2_diag_logf("copyFromTexture(staged) oob s=(fmt=%u lay=%u %lux%lu mip=%lu sl=%lu orig=%lu,%lu) d=(fmt=%u lay=%u %lux%lu mip=%lu sl=%lu orig=%lu,%lu) sz=%lux%lu",
+                        sFmt, s->_layout, (unsigned long)sw, (unsigned long)sh, (unsigned long)sourceLevel, (unsigned long)sourceSlice,
+                        (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y,
+                        dFmt, d->_layout, (unsigned long)dw, (unsigned long)dh, (unsigned long)destinationLevel, (unsigned long)destinationSlice,
+                        (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y,
+                        (unsigned long)sourceSize.width, (unsigned long)sourceSize.height);
         NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
         return YES;
     }
@@ -27176,21 +27235,6 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
         return;
     }
-    const NSUInteger sd = (s->_desc && s->_desc.textureType == MTLTextureType3D)
-        ? ((s->_desc.depth >> sourceLevel) ? (s->_desc.depth >> sourceLevel) : 1) : 1;
-    const NSUInteger dd = (d->_desc && d->_desc.textureType == MTLTextureType3D)
-        ? ((d->_desc.depth >> destinationLevel) ? (d->_desc.depth >> destinationLevel) : 1) : 1;
-    if (sourceOrigin.x > sw || sourceSize.width > sw - sourceOrigin.x ||
-        sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
-        sourceOrigin.z > sd || sourceSize.depth > sd - sourceOrigin.z ||
-        destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
-        destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y ||
-        destinationOrigin.z > dd || sourceSize.depth > dd - destinationOrigin.z) {
-        NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds");
-        }
-        return;
-    }
     const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
     const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
     const uint32_t bw = nm_v2_block_width(sFmt);
@@ -27201,6 +27245,33 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         nm_v2_is_bc_format(sFmt) != nm_v2_is_bc_format(dFmt)) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
+        }
+        return;
+    }
+    const NSUInteger swBound = nm_v2_align_extent_to_block(sw, bw);
+    const NSUInteger shBound = nm_v2_align_extent_to_block(sh, bh);
+    const NSUInteger dwBound = nm_v2_align_extent_to_block(dw, bw);
+    const NSUInteger dhBound = nm_v2_align_extent_to_block(dh, bh);
+    const NSUInteger sd = (s->_desc && s->_desc.textureType == MTLTextureType3D)
+        ? ((s->_desc.depth >> sourceLevel) ? (s->_desc.depth >> sourceLevel) : 1) : 1;
+    const NSUInteger dd = (d->_desc && d->_desc.textureType == MTLTextureType3D)
+        ? ((d->_desc.depth >> destinationLevel) ? (d->_desc.depth >> destinationLevel) : 1) : 1;
+    if (sourceOrigin.x > swBound || sourceSize.width > swBound - sourceOrigin.x ||
+        sourceOrigin.y > shBound || sourceSize.height > shBound - sourceOrigin.y ||
+        sourceOrigin.z > sd || sourceSize.depth > sd - sourceOrigin.z ||
+        destinationOrigin.x > dwBound || sourceSize.width > dwBound - destinationOrigin.x ||
+        destinationOrigin.y > dhBound || sourceSize.height > dhBound - destinationOrigin.y ||
+        destinationOrigin.z > dd || sourceSize.depth > dd - destinationOrigin.z) {
+        nm_v2_diag_logf("copyFromTexture(linear) oob s=(fmt=%u lay=%u %lux%lux%lu b=%ux%u mip=%lu sl=%lu orig=%lu,%lu,%lu) d=(fmt=%u lay=%u %lux%lux%lu mip=%lu sl=%lu orig=%lu,%lu,%lu) sz=%lux%lux%lu",
+                        sFmt, s->_layout, (unsigned long)sw, (unsigned long)sh, (unsigned long)sd, bw, bh,
+                        (unsigned long)sourceLevel, (unsigned long)sourceSlice,
+                        (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y, (unsigned long)sourceOrigin.z,
+                        dFmt, d->_layout, (unsigned long)dw, (unsigned long)dh, (unsigned long)dd,
+                        (unsigned long)destinationLevel, (unsigned long)destinationSlice,
+                        (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y, (unsigned long)destinationOrigin.z,
+                        (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, (unsigned long)sourceSize.depth);
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds");
         }
         return;
     }
@@ -27575,8 +27646,10 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const NSUInteger ld = (d->_desc && d->_desc.textureType == MTLTextureType3D)
         ? ((d->_desc.depth >> destinationLevel) ? (d->_desc.depth >> destinationLevel) : 1)
         : 1;
-    if (destinationOrigin.x > lw || sourceSize.width > lw - destinationOrigin.x ||
-        destinationOrigin.y > lh || sourceSize.height > lh - destinationOrigin.y ||
+    const NSUInteger lwBound = nm_v2_align_extent_to_block(lw, bw);
+    const NSUInteger lhBound = nm_v2_align_extent_to_block(lh, bh);
+    if (destinationOrigin.x > lwBound || sourceSize.width > lwBound - destinationOrigin.x ||
+        destinationOrigin.y > lhBound || sourceSize.height > lhBound - destinationOrigin.y ||
         destinationOrigin.z > ld || sourceSize.depth > ld - destinationOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: destination rect out of bounds");
@@ -28062,8 +28135,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     const NSUInteger ld = (s->_desc && s->_desc.textureType == MTLTextureType3D)
         ? ((s->_desc.depth >> sourceLevel) ? (s->_desc.depth >> sourceLevel) : 1)
         : 1;
-    if (sourceOrigin.x > lw || sourceSize.width > lw - sourceOrigin.x ||
-        sourceOrigin.y > lh || sourceSize.height > lh - sourceOrigin.y ||
+    const NSUInteger lwBound = nm_v2_align_extent_to_block(lw, bw);
+    const NSUInteger lhBound = nm_v2_align_extent_to_block(lh, bh);
+    if (sourceOrigin.x > lwBound || sourceSize.width > lwBound - sourceOrigin.x ||
+        sourceOrigin.y > lhBound || sourceSize.height > lhBound - sourceOrigin.y ||
         sourceOrigin.z > ld || sourceSize.depth > ld - sourceOrigin.z) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: source rect out of bounds");
@@ -39279,7 +39354,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 for (uint32_t k = 0; k < vr.input_count && vr.inputs != nullptr; ++k) {
                     if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
                         const uint32_t cmask = vr.inputs[k].compmask & 0xFu;
-                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u);
+                        const uint32_t vsFloatBit = (vr.inputs[k].interp_mode == 1u) ? 0x1000u : 0u;
+                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u) | vsFloatBit;
                         foundAttr = YES;
                         break;
                     }
