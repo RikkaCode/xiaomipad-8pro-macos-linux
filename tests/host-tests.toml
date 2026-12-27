@@ -870,6 +870,9 @@ flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=
 for unit in ChargePolicy PianoMca ChargePumpSession; do
     clang -std=c11 "${flags[@]}" -c "$source_dir/$unit.c" -o "$OUT/$unit.o"
 done
+clang -std=c11 "${flags[@]}" -c "$source_dir/ChargeMipps.c" -o "$OUT/ChargeMipps.o"
+clang++ -std=c++20 "${flags[@]}" "$source_dir/tests/mipps_host.cpp" "$OUT/ChargeMipps.o" -o "$OUT/mipps"
+"$OUT/mipps"
 for suite in policy contract_link pdo_firmware fastcharge charge_parity cp_session; do
     clang++ -std=c++20 "${flags[@]}" "$source_dir/tests/${suite}_host.cpp" \
         "$OUT/ChargePolicy.o" "$OUT/PianoMca.o" "$OUT/ChargePumpSession.o" -o "$OUT/$suite"

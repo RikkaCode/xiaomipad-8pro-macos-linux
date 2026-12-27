@@ -1040,7 +1040,13 @@ public:
             const int attachOk = (mippsAttempted_ && wasConnected_ && attachSeq_ == mippsAttachSeq_ && boardCfg_.gen == mippsServiceGen_) ? 1 : 0;
             const int svcOk = (boardCfg_.gen == mippsServiceGen_) ? 1 : 0;
             PianoMippsRequest req{};
-            piano_mipps_next(&mipps_, now, attachOk, svcOk, &req);
+            // Digest chunks and confirmation are local work. Sleeping a poll interval between chunks can lose VBUS.
+            constexpr unsigned maxSteps = PIANO_MIPPS_ID_SEARCH / PIANO_MIPPS_ID_CHUNK + 8u;
+            for (unsigned i = 0; i < maxSteps; ++i) {
+                piano_mipps_next(&mipps_, now, attachOk, svcOk, &req);
+                if (req.kind != PIANO_MIPPS_REQ_NONE || mipps_.state == PIANO_MIPPS_DONE || req.wait_until_ms > now)
+                    break;
+            }
             if (req.kind == PIANO_MIPPS_REQ_WRITE || req.kind == PIANO_MIPPS_REQ_READ) {
                 prop = req.prop;
                 isWrite = (req.kind == PIANO_MIPPS_REQ_WRITE);

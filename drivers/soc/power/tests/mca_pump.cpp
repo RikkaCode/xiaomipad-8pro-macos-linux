@@ -1903,6 +1903,73 @@ static void wave5jAuditFixes() {
     }
 }
 
+static void mippsZeroReportedId(bool match) {
+    // Xiaomi 45 W C2C. Only VDM settling advances the simulated worker clock.
+    const uint32_t rows[7][3] = {{3600, 11000, 4100}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+    Session s;
+    PianoMippsKeys keys{};
+    keys.count = 1;
+    memset(keys.k[0].key, 0x44, sizeof keys.k[0].key);
+    s.pump.setMippsKeys(keys);
+    s.source.rdo = 0x3301f452u;
+    s.source.updated_ms = s.now;
+    ++s.source.seq;
+    s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+    s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, s.now, 100, false, true, false, true, true,
+                McaPumpStamp{1, 1, 0, 1, true}, [&s]() { return s.pump.guardStop(); });
+    assert(s.pump.mippsBusy());
+
+    uint8_t blob[16]{}, len = 0, msg[20]{};
+    uint32_t prop = 0, val = 0;
+    bool wr = false;
+    auto next = [&]() { return s.pump.nextMcaOp(s.now, prop, val, wr, blob, len); };
+    auto op = [&](uint32_t expected, bool write, uint32_t word) {
+        assert(next() && prop == expected && wr == write);
+        uint8_t reply[16]{};
+        if (wr && prop == PIANO_MIPPS_PROP_AUTH) {
+            assert(len == 16);
+            for (unsigned i = 0; i < 16; ++i) msg[i] = blob[i ^ 3];
+        } else if (wr) {
+            assert((len == 0 && val == word) || (prop == PIANO_MIPPS_PROP_VDM_BASE + 3 && len == 16));
+        } else if (prop == PIANO_MIPPS_PROP_AUTH) {
+            uint8_t digest[32];
+            msg[18] = 0xaa;
+            msg[19] = 0x87;
+            piano_mipps_hmac_sha256(keys.k[0].key, sizeof keys.k[0].key, msg, sizeof msg, digest);
+            for (unsigned i = 0; i < 16; ++i) reply[i] = digest[i ^ 3];
+            if (!match) reply[15] ^= 1;
+        } else pbat_put32(reply, word);
+        s.pump.onMcaOpDone(prop, wr ? val : 0, wr, true, s.now, reply, wr ? 0 : 16);
+    };
+    auto vdm = [&](uint32_t cmd, uint32_t flag) {
+        op(PIANO_MIPPS_PROP_VDM_BASE + cmd - 1, true, flag);
+        assert(!next());
+        s.now += (cmd == 4 || cmd == 5) ? 500 : PIANO_MIPPS_POLL_MS;
+        op(PIANO_MIPPS_PROP_VBUS, false, 4980000);
+        op(PIANO_MIPPS_PROP_UVDM_STATE, false, cmd);
+    };
+    op(PIANO_MIPPS_PROP_VERIFY_PROCESS, true, 1);
+    vdm(1, 0);
+    op(PIANO_MIPPS_PROP_VERSION, false, 1);
+    op(PIANO_MIPPS_PROP_PD_VERIFIED, true, 0);
+    for (unsigned cmd = 2; cmd <= 5; ++cmd) vdm(cmd, 0);
+    op(PIANO_MIPPS_PROP_AUTH, false, 0);
+    op(PIANO_MIPPS_PROP_ADAPTER_ID, false, 0);
+    // The very next call must issue command 7 or start rejection cleanup.
+    if (match) {
+        vdm(7, 1);
+        vdm(6, 1);
+        op(PIANO_MIPPS_PROP_VBUS, false, 4980000);
+        op(PIANO_MIPPS_PROP_PD_VERIFIED, true, 1);
+    } else {
+        op(PIANO_MIPPS_PROP_PD_VERIFIED, true, 0);
+        vdm(7, 0);
+    }
+    op(PIANO_MIPPS_PROP_VERIFY_PROCESS, true, 0);
+    assert(!next() && !s.pump.mippsBusy());
+    assert(strstr(s.pump.traceText(), match ? "mipps-done v=1 id=0000aa87" : "err=answer matches no adapter ID"));
+}
+
 static void mippsActiveRdoRefreshStaysVerified() {
     auto reportVal = [](const McaPump &p, const char *k) -> uint32_t {
         uint32_t val = 0;
@@ -2065,6 +2132,8 @@ int main() {
     ucsiTraceAndMippsGoneReasons();
     mippsGoneBackoffAndBootArg();
     mippsSettleAndTrace();
+    mippsZeroReportedId(true);
+    mippsZeroReportedId(false);
     hotUnplugSingleFlag();
     sleepHandoverRestoresWdAndSkips100mA();
     wave5jAuditFixes();

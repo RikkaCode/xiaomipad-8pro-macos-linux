@@ -11,6 +11,13 @@ typedef struct {
     uint32_t used;
 } Sha256;
 
+/* Keep even the last clear of a stack buffer visible to the compiler. */
+static void wipe(void *p, size_t bytes)
+{
+    memset(p, 0, bytes);
+    __asm__ volatile("" : : "r"(p) : "memory");
+}
+
 static const uint32_t K256[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -41,7 +48,7 @@ static void sha_block(Sha256 *s, const uint8_t *p)
         h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
     }
     s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d; s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
-    memset(w, 0, sizeof w);
+    wipe(w, sizeof w);
 }
 
 static void sha_init(Sha256 *s)
@@ -67,9 +74,9 @@ static void sha_update(Sha256 *s, const uint8_t *p, size_t n)
 static void sha_final(Sha256 *s, uint8_t out[32])
 {
     const uint64_t bits = s->bytes * 8u;
-    const uint8_t one = 0x80, zero = 0;
-    sha_update(s, &one, 1);
-    while (s->used != 56) sha_update(s, &zero, 1);
+    /* FIPS 180-4 section 5.1.1: leave eight bytes for the length in this block or the next. */
+    static const uint8_t padding[64] = {0x80};
+    sha_update(s, padding, (s->used < 56 ? 56 : 120) - s->used);
     uint8_t len[8];
     for (unsigned i = 0; i < 8; i++) len[i] = (uint8_t)(bits >> (56 - 8 * i));
     sha_update(s, len, 8);
@@ -77,7 +84,7 @@ static void sha_final(Sha256 *s, uint8_t out[32])
         out[4 * i] = (uint8_t)(s->h[i] >> 24); out[4 * i + 1] = (uint8_t)(s->h[i] >> 16);
         out[4 * i + 2] = (uint8_t)(s->h[i] >> 8); out[4 * i + 3] = (uint8_t)s->h[i];
     }
-    memset(s, 0, sizeof *s);
+    wipe(s, sizeof *s);
 }
 
 void piano_mipps_sha256(const uint8_t *data, size_t bytes, uint8_t digest[32])
@@ -88,18 +95,43 @@ void piano_mipps_sha256(const uint8_t *data, size_t bytes, uint8_t digest[32])
     sha_final(&s, digest);
 }
 
+/* RFC 2104 section 4: the states after the two key blocks are reusable and as sensitive as the key. */
+typedef struct {
+    Sha256 inner, outer;
+} HmacPads;
+
+static void hmac_prepare(HmacPads *pads, const uint8_t *key, size_t key_bytes)
+{
+    uint8_t pad[64] = {0};
+    if (key_bytes > sizeof pad) piano_mipps_sha256(key, key_bytes, pad);
+    else if (key_bytes) memcpy(pad, key, key_bytes);
+    for (unsigned i = 0; i < sizeof pad; i++) pad[i] ^= 0x36u;
+    sha_init(&pads->inner);
+    sha_update(&pads->inner, pad, sizeof pad);
+    for (unsigned i = 0; i < sizeof pad; i++) pad[i] ^= 0x36u ^ 0x5cu;
+    sha_init(&pads->outer);
+    sha_update(&pads->outer, pad, sizeof pad);
+    wipe(pad, sizeof pad);
+}
+
+static void hmac_digest(const HmacPads *pads, const uint8_t *msg, size_t msg_bytes, uint8_t digest[32])
+{
+    uint8_t inner[32];
+    Sha256 s = pads->inner;
+    sha_update(&s, msg, msg_bytes);
+    sha_final(&s, inner);
+    s = pads->outer;
+    sha_update(&s, inner, sizeof inner);
+    sha_final(&s, digest);
+    wipe(inner, sizeof inner);
+}
+
 void piano_mipps_hmac_sha256(const uint8_t *key, size_t key_bytes, const uint8_t *msg, size_t msg_bytes, uint8_t digest[32])
 {
-    uint8_t k[64], pad[64], inner[32];
-    memset(k, 0, sizeof k);
-    if (key_bytes > 64) piano_mipps_sha256(key, key_bytes, k);
-    else if (key_bytes) memcpy(k, key, key_bytes);
-    Sha256 s;
-    for (unsigned i = 0; i < 64; i++) pad[i] = (uint8_t)(k[i] ^ 0x36u);
-    sha_init(&s); sha_update(&s, pad, 64); sha_update(&s, msg, msg_bytes); sha_final(&s, inner);
-    for (unsigned i = 0; i < 64; i++) pad[i] = (uint8_t)(k[i] ^ 0x5cu);
-    sha_init(&s); sha_update(&s, pad, 64); sha_update(&s, inner, 32); sha_final(&s, digest);
-    memset(k, 0, sizeof k); memset(pad, 0, sizeof pad); memset(inner, 0, sizeof inner);
+    HmacPads pads = {0};
+    hmac_prepare(&pads, key, key_bytes);
+    hmac_digest(&pads, msg, msg_bytes, digest);
+    wipe(&pads, sizeof pads);
 }
 
 /* ---------------------------------------------------------------- the private key file */
@@ -118,7 +150,7 @@ int piano_mipps_keys_parse(const uint8_t *data, size_t bytes, PianoMippsKeys *ou
     piano_mipps_sha256(data, 16u + 48u * count, digest);
     uint8_t diff = 0;
     for (unsigned i = 0; i < 32; i++) diff |= (uint8_t)(digest[i] ^ data[16u + 48u * count + i]);
-    memset(digest, 0, sizeof digest);
+    wipe(digest, sizeof digest);
     if (diff) return PIANO_MIPPS_E_FORMAT;
     for (uint32_t i = 0; i < count; i++) {
         memcpy(out->k[i].seed, data + 16 + 48 * i, 16);
@@ -131,8 +163,7 @@ int piano_mipps_keys_parse(const uint8_t *data, size_t bytes, PianoMippsKeys *ou
 void piano_mipps_keys_wipe(PianoMippsKeys *keys)
 {
     if (!keys) return;
-    volatile uint8_t *p = (volatile uint8_t *)keys;
-    for (size_t i = 0; i < sizeof *keys; i++) p[i] = 0;
+    wipe(keys, sizeof *keys);
 }
 
 /* ---------------------------------------------------------------- the engine */
@@ -240,16 +271,16 @@ int piano_mipps_start(PianoMipps *m, const PianoMippsKeys *keys, uint32_t key_in
     return PIANO_MIPPS_OK;
 }
 
-static int digest_matches(const PianoMipps *m, uint32_t id)
+static int digest_matches(const PianoMipps *m, const HmacPads *pads, uint32_t id)
 {
     uint8_t msg[20], d[32];
     memcpy(msg, m->challenge, 16);
     msg[16] = (uint8_t)(id >> 24); msg[17] = (uint8_t)(id >> 16); msg[18] = (uint8_t)(id >> 8); msg[19] = (uint8_t)id;
-    const PianoMippsKey *k = &m->keys->k[m->key_index];
-    piano_mipps_hmac_sha256(k->key, sizeof k->key, msg, sizeof msg, d);
+    hmac_digest(pads, msg, sizeof msg, d);
     uint8_t diff = 0;
     for (unsigned i = 0; i < PIANO_MIPPS_VDM_BYTES; i++) diff |= (uint8_t)(d[i] ^ m->response[i]);
-    memset(d, 0, sizeof d); memset(msg, 0, sizeof msg);
+    wipe(d, sizeof d);
+    wipe(msg, sizeof msg);
     return diff == 0;
 }
 
@@ -334,12 +365,19 @@ void piano_mipps_next(PianoMipps *m, uint64_t now_ms, int attach_current, int se
         req->wait_until_ms = now_ms;
         return;
     case P_DIGEST: {
-        /* the reported ID first, then IDs 0..65535 in chunks (the caller's thread yields between calls) */
-        if (m->id_next == 0 && m->adapter_id && digest_matches(m, m->adapter_id)) { advance(m); req->wait_until_ms = now_ms; return; }
+        HmacPads pads = {0};
+        const PianoMippsKey *k = &m->keys->k[m->key_index];
+        hmac_prepare(&pads, k->key, sizeof k->key);
+        int match = m->id_next == 0 && m->adapter_id && digest_matches(m, &pads, m->adapter_id);
         const uint32_t end = m->id_next + PIANO_MIPPS_ID_CHUNK;
-        for (; m->id_next < end && m->id_next < PIANO_MIPPS_ID_SEARCH; m->id_next++)
-            if (digest_matches(m, m->id_next)) { m->adapter_id = m->id_next; advance(m); req->wait_until_ms = now_ms; return; }
-        if (m->id_next >= PIANO_MIPPS_ID_SEARCH) { m->adapter_id = 0; goto_finish(m, PIANO_MIPPS_E_REJECTED); }
+        while (!match && m->id_next < end && m->id_next < PIANO_MIPPS_ID_SEARCH) {
+            match = digest_matches(m, &pads, m->id_next);
+            if (match) m->adapter_id = m->id_next;
+            else m->id_next++;
+        }
+        wipe(&pads, sizeof pads);
+        if (match) advance(m);
+        else if (m->id_next >= PIANO_MIPPS_ID_SEARCH) { m->adapter_id = 0; goto_finish(m, PIANO_MIPPS_E_REJECTED); }
         req->wait_until_ms = now_ms;   /* the next chunk at once */
         return;
     }
