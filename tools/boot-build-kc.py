@@ -293,4 +293,6 @@ def main():
         candidate.replace(output)
         print(f"{output}: {total} bytes")
 if __name__ == "__main__":
+    if os.environ.get("PIANO_PRIVATE_BOOT") == "1":
+        os.umask(0o077)
     main()

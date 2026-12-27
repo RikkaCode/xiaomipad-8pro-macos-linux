@@ -85,6 +85,9 @@ def main() -> None:
     repo = Path('/project')
     work = Path('/build/power')
     work.mkdir(exist_ok=True)
+    stray = work / 'mipps_keys_local.h'
+    if stray.exists() or stray.is_symlink():
+        raise SystemExit('Unexpected MiPPS header in the power build directory')
     here = Path(__file__).resolve().parent
     board_toml = repo / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'
     direct_gauges = write_board_header(board_toml, work / 'PianoPowerBoard.h')
@@ -95,12 +98,40 @@ def main() -> None:
         sources.append(here / 'PianoCharging/PianoPower/ChargePolicy.c')
         sources.append(here / 'PianoCharging/PianoPower/ChargePumpSession.c')
         sources.append(here / 'PianoCharging/PianoPower/ChargeMipps.c')
-    drivers['compile_driver'](
-        'PianoPower',
-        sources,
-        [here, here / 'protocol', work, here / 'Sm8750Power', repo / 'drivers/common/tlmm'],
-        descriptor=here / 'PianoPower.json',
-    )
+    includes = [here, here / 'protocol']
+    mipps_dir = os.environ.get('PIANO_MIPPS_KEYS_DIR')
+    mode = os.environ.get('PIANO_MIPPS_KEYS_MODE', 'external' if mipps_dir else 'none')
+    if mode == 'none':
+        defines = ['PIANO_DISABLE_LOCAL_MIPPS_KEYS=1']
+    else:
+        if mode == 'external' and mipps_dir:
+            directory = Path(mipps_dir)
+            includes.append(directory)
+        elif mode == 'repo':
+            directory = here
+        else:
+            raise SystemExit('Invalid MiPPS key mode or missing external directory')
+        header = directory / 'mipps_keys_local.h'
+        if not header.is_file() or header.is_symlink():
+            raise SystemExit('Selected MiPPS header must be a regular file')
+        defines = [f'PIANO_MIPPS_KEYS_HEADER="{header.absolute()}"']
+    keyed = mode != 'none'
+    includes.extend([work, here / 'Sm8750Power', repo / 'drivers/common/tlmm'])
+    previous_mask = os.umask(0o077) if keyed else None
+    try:
+        drivers['compile_driver'](
+            'PianoPower',
+            sources,
+            includes,
+            defines=defines,
+            descriptor=here / 'PianoPower.json',
+            extra_flags=('-fno-caret-diagnostics',) if keyed else (),
+            private=keyed,
+            redact_diagnostics=keyed,
+        )
+    finally:
+        if previous_mask is not None:
+            os.umask(previous_mask)
 
 
 if __name__ == '__main__':

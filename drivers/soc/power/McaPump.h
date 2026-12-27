@@ -16,7 +16,12 @@
 #include <sys/random.h>
 #include <string.h>
 
-#if __has_include("mipps_keys_local.h")
+#if defined(PIANO_DISABLE_LOCAL_MIPPS_KEYS)
+#define PIANO_HAS_LOCAL_MIPPS_KEYS 0
+#elif defined(PIANO_MIPPS_KEYS_HEADER)
+#define PIANO_HAS_LOCAL_MIPPS_KEYS 1
+#include PIANO_MIPPS_KEYS_HEADER
+#elif __has_include("mipps_keys_local.h")
 #define PIANO_HAS_LOCAL_MIPPS_KEYS 1
 #include "mipps_keys_local.h"
 #else

@@ -3,6 +3,7 @@
 """Host tests for the shared product cache, scoped board keys, userland stamps and the system disk's store image."""
 import ast
 from contextlib import redirect_stdout
+import errno
 import fcntl
 import hashlib
 import io
@@ -22,7 +23,7 @@ import time
 import tomllib
 import unittest
 import zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tools/installer'))
@@ -2000,6 +2001,219 @@ class KernelEntryCacheTest(unittest.TestCase):
 
         self.assertEqual(events, ['update', ('collection', b'rebuilt', True)])
 
+    def test_mipps_aborted_collection_forces_keyless_boot_to_relink(self):
+        header = self.inputs / 'mipps_keys_local.h'
+        header.write_text('// synthetic')
+        stamp = self.output / 'kernelcollection.link-version'
+        stamp.write_text('keyless keyless')
+        kc = self.output / 'kernelcollection.bin'
+        self.kernel.write_bytes(b'kernel')
+        cache = dict(resolve=product_cache.resolve, store_tree=Mock())
+
+        def restore(*args, **kwargs):
+            self.assertTrue(kwargs['private'])
+            self.assertFalse(stamp.exists())
+
+        def link(*args):
+            self.assertFalse(stamp.exists())
+            kc.write_bytes(b'keyed' if header.exists() else b'keyless')
+            kc.chmod(0o644)
+            header.unlink(missing_ok=True)
+
+        cache['restore_tree'] = restore
+        pack = Mock()
+        with patch.dict(self.globals, ensure_kernel=lambda *a: self.kernel, product_cache_tools=lambda: cache,
+                        driver_versions=lambda inputs, *, power_ver: {'power': 'keyed' if header.exists() else 'keyless'},
+                        collection_link_version=lambda persistent, kernel, versions: versions['power'],
+                        ensure_driver_groups=Mock(), ensure_collection_env=Mock(), in_container=link,
+                        firmware=Mock(), pack_boot=pack):
+            with self.assertRaisesRegex(SystemExit, 'Driver inputs changed'):
+                self.globals['collection'](self.output, self.inputs, False)
+            self.assertEqual(kc.read_bytes(), b'keyed')
+            self.assertEqual(kc.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(stamp.exists())
+            cache['store_tree'].assert_not_called()
+            args = self._args('boot')
+            args.esp = True
+            self.dispatch(args, self.output, self.inputs, [], 102400)
+            pack.assert_called_once()
+            self.assertFalse(pack.call_args.kwargs['private'])
+            self.assertEqual(kc.read_bytes(), b'keyless')
+            self.assertEqual(stamp.read_text(), 'keyless keyless')
+
+    def test_mipps_boot_uses_the_selected_collection_even_after_header_removal(self):
+        self.kernel.write_bytes(b'kernel')
+        header = self.inputs / 'mipps_keys_local.h'
+        kc = self.output / 'kernelcollection.bin'
+        stamp = kc.with_suffix('.link-version')
+        args = self._args('boot')
+        args.esp = True
+        header.write_text('// synthetic')
+
+        def restore(root, category, version, items, **kwargs):
+            self.assertEqual(version, 'inner')
+            self.assertTrue(kwargs['private'])
+            kc.write_bytes(b'keyed collection')
+            header.unlink()
+            return {'keyed': True}
+
+        def package(image, command, *, mounts, env, **kwargs):
+            self.assertFalse(header.exists())
+            self.assertIn('PIANO_PRIVATE_BOOT=1', env)
+            stage = Path(next(m.split(':')[0] for m in mounts if m.endswith(':/boot-output')))
+            (stage / 'BOOT.BIN').write_bytes(kc.read_bytes())
+            (stage / 'boot-esp.img').write_bytes(b'image')
+
+        cache = dict(resolve=product_cache.resolve, restore_tree=Mock(side_effect=restore),
+                     _clone_file=product_cache._clone_file)
+        with patch.dict(self.globals, ensure_kernel=lambda *a: self.kernel, product_cache_tools=lambda: cache,
+                        driver_versions=lambda inputs, *, power_ver: {'power': 'inner' if header.exists() else 'outer'},
+                        collection_link_version=lambda persistent, kernel, versions: versions['power'],
+                        firmware=Mock(), container_image=Mock(),
+                        linux_release=Mock(return_value={'dtb': b''})), redirect_stdout(io.StringIO()), \
+                patch.dict(self.globals['_HOST_ENV'], docker_run=Mock(side_effect=package)):
+            self.dispatch(args, self.output, self.inputs, [], 102400)
+            self.assertEqual(stamp.read_text(), 'inner keyed')
+            for parent in (self.output, self.output / 'boot-products/current'):
+                for name in ('BOOT.BIN', 'boot-esp.img'):
+                    self.assertEqual((parent / name).stat().st_mode & 0o777, 0o400)
+            # A warm hit must carry the same privacy state through firmware preparation.
+            header.write_text('// synthetic')
+            self.globals['firmware'].side_effect = lambda *a: header.unlink()
+            self.dispatch(args, self.output, self.inputs, [], 102400)
+            cache['restore_tree'].assert_called_once()
+            self.assertEqual(self.globals['_HOST_ENV']['docker_run'].call_count, 2)
+            header.write_text('// synthetic')
+            self.globals['firmware'].side_effect = lambda *a: stamp.write_text('different keyless')
+            with self.assertRaisesRegex(RuntimeError, 'Kernel collection changed'):
+                self.dispatch(args, self.output, self.inputs, [], 102400)
+            self.assertEqual(self.globals['_HOST_ENV']['docker_run'].call_count, 2)
+
+    def test_mipps_preseeded_collection_uses_one_header_read_for_version_and_privacy(self):
+        self.kernel.write_bytes(b'kernel')
+        header = self.inputs / 'mipps_keys_local.h'
+        header.write_text('// synthetic')
+        power = self.globals['power_version'](self.inputs)
+        version = self.globals['collection_link_version'](False, self.globals['digest'](self.kernel), {'power': power})
+        header.unlink()
+        seed = self.root / 'seed'
+        seed.mkdir()
+        for name in ('kernelcollection.bin', 'kernelcollection.natives.json', 'collection.log'):
+            (seed / name).write_bytes(b'cached keyed artifact')
+        self.assertTrue(product_cache.store_tree(
+            product_cache.resolve(self.inputs), 'collection', version, [(p.name, p) for p in seed.iterdir()],
+            metadata={'keyed': True}, private=True))
+
+        select = self.globals['_power_version_and_mipps']
+
+        def transient_selection(inputs):
+            self.assertFalse(header.exists())
+            header.write_text('// synthetic')
+            try:
+                return select(inputs)
+            finally:
+                header.unlink()
+
+        def package(image, command, *, mounts, env, **kwargs):
+            self.assertFalse(header.exists())
+            self.assertIn('PIANO_PRIVATE_BOOT=1', env)
+            stage = Path(next(m.split(':')[0] for m in mounts if m.endswith(':/boot-output')))
+            (stage / 'BOOT.BIN').write_bytes(kc.read_bytes())
+            (stage / 'boot-esp.img').write_bytes(b'image')
+
+        args = self._args('boot')
+        args.esp = True
+        kc = self.output / 'kernelcollection.bin'
+        stamp = kc.with_suffix('.link-version')
+        read = Mock(wraps=self.globals['_read_mipps_header'])
+        with patch.dict(self.globals, DRIVER_GROUPS=(self.globals['DRIVER_GROUP_BY_NAME']['power'],),
+                        _power_version_and_mipps=transient_selection, _read_mipps_header=read,
+                        ensure_kernel=lambda *a: self.kernel, firmware=Mock(), container_image=Mock(),
+                        ensure_driver_groups=Mock(side_effect=AssertionError('expected a collection cache hit')),
+                        linux_release=Mock(return_value={'dtb': b''})), redirect_stdout(io.StringIO()), \
+                patch.dict(self.globals['_HOST_ENV'], docker_run=package):
+            for stale in (False, True):
+                with self.subTest(stale=stale):
+                    if stale:
+                        kc.write_bytes(b'stale')
+                        stamp.write_text(f'{version} keyless')
+                    read.reset_mock()
+                    self.dispatch(args, self.output, self.inputs, [], 102400)
+                    read.assert_called_once_with(header)
+                    self.assertEqual(stamp.read_text(), f'{version} keyed')
+                    for parent in (self.output, self.output / 'boot-products/current'):
+                        payload = parent / 'BOOT.BIN'
+                        self.assertEqual(payload.read_bytes(), b'cached keyed artifact')
+                        self.assertEqual(payload.stat().st_mode & 0o777, 0o400)
+
+    def test_mipps_collection_rejects_mismatched_cache_privacy(self):
+        self.kernel.write_bytes(b'kernel')
+        stamp = self.output / 'kernelcollection.link-version'
+        header = self.inputs / 'mipps_keys_local.h'
+        for keyed, metadata in ((False, {'keyed': True}), (True, {'keyed': False}), (True, {})):
+            if keyed:
+                header.write_text('// synthetic')
+            stamp.write_text('obsolete')
+            cache = dict(resolve=product_cache.resolve, restore_tree=Mock(return_value=metadata))
+            with self.subTest(keyed=keyed, metadata=metadata), patch.dict(
+                    self.globals, ensure_kernel=lambda *a: self.kernel, product_cache_tools=lambda: cache,
+                    driver_versions=lambda inputs, *, power_ver: {'power': power_ver}, pack_boot=Mock()):
+                with self.assertRaisesRegex(RuntimeError, 'inconsistent MiPPS metadata'):
+                    self.dispatch(self._args('boot'), self.output, self.inputs, [], 102400)
+                self.assertFalse(stamp.exists())
+                self.globals['pack_boot'].assert_not_called()
+
+    def test_mipps_collection_checks_identity_on_link_and_store(self):
+        header = self.inputs / 'mipps_keys_local.h'
+        header.write_text('// synthetic')
+        stamp = self.output / 'kernelcollection-persistent.link-version'
+        self.kernel.write_bytes(b'kernel')
+        old_mask = os.umask(0o022)
+        self.addCleanup(os.umask, old_mask)
+        for phase in ('link', 'store', 'stable'):
+            stamp.write_text('obsolete')
+
+            def replace_header():
+                other = self.inputs / 'replacement'
+                other.write_text('// synthetic')
+                other.replace(header)
+
+            def restore(root, category, key, items, **kwargs):
+                self.assertTrue(kwargs['private'])
+                self.assertFalse(stamp.exists())
+
+            def link(*args):
+                for name in ('kernelcollection-persistent.bin', 'kernelcollection-persistent.natives.json',
+                             'collection-persistent.log'):
+                    path = self.output / name
+                    path.write_bytes(b'fresh')
+                    path.chmod(0o644)
+                if phase == 'link':
+                    replace_header()
+
+            def store(root, category, key, items, **kwargs):
+                self.assertTrue(kwargs['private'])
+                self.assertEqual(kwargs['metadata'], {'keyed': True})
+                self.assertFalse(stamp.exists())
+                for _, path in items:
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                if phase == 'store':
+                    replace_header()
+
+            cache = dict(resolve=product_cache.resolve, restore_tree=restore, store_tree=Mock(side_effect=store))
+            with self.subTest(phase=phase), patch.dict(
+                    self.globals, ensure_kernel=lambda *a: self.kernel, product_cache_tools=lambda: cache,
+                    driver_versions=lambda inputs, *, power_ver: {'power': power_ver}, collection_link_version=lambda *a: 'new',
+                    ensure_driver_groups=Mock(), ensure_collection_env=Mock(), in_container=link):
+                if phase == 'stable':
+                    self.globals['collection'](self.output, self.inputs, True)
+                    self.assertEqual(stamp.read_text(), 'new keyed')
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'MiPPS header changed'):
+                        self.globals['collection'](self.output, self.inputs, True)
+                    self.assertFalse(stamp.exists())
+                self.assertEqual(cache['store_tree'].called, phase in ('stable', 'store'))
+
     def test_ensure_kernel_reuses_current_and_builds_missing(self):
         self.assertIn('ensure_kernel', self.globals)
         ensure = self.globals['ensure_kernel']
@@ -2038,6 +2252,432 @@ class DriverGroupRegistryTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.build_ns = runpy.run_path(str(REPO / 'tools/build'))
         self.globals = self.build_ns['ensure_driver_groups'].__globals__
+
+    def mipps_inputs(self):
+        for kind in ('absent', 'regular', 'symlink', 'directory'):
+            inputs = self.root / kind
+            inputs.mkdir()
+            header = inputs / 'mipps_keys_local.h'
+            if kind == 'regular':
+                header.write_text('// synthetic header')
+            elif kind == 'symlink':
+                target = inputs / 'target.h'
+                target.write_text('// synthetic target')
+                header.symlink_to(target)
+            elif kind == 'directory':
+                header.mkdir()
+            yield inputs, kind == 'regular'
+
+    def test_mipps_header_invalidates_only_power(self):
+        power_version = self.globals['power_version']
+        driver_versions = self.globals['driver_versions']
+        base = power_version()
+        for inputs, present in self.mipps_inputs():
+            with self.subTest(kind=inputs.name):
+                if not present:
+                    self.assertEqual(power_version(inputs), base)
+                    continue
+                versions = driver_versions(inputs)
+                self.assertNotEqual(versions['power'], base)
+                self.assertEqual(versions['power'], power_version(inputs))
+                (inputs / 'mipps_keys_local.h').write_text('// different header')
+                updated = driver_versions(inputs)
+                self.assertEqual(updated['power'], power_version(inputs))
+                self.assertEqual({name for name in versions if updated[name] != versions[name]}, {'power'})
+
+    def test_mipps_mount_is_read_only_and_scoped_to_piano_power(self):
+        out = self.root / 'output'
+        out.mkdir()
+        for inputs, present in self.mipps_inputs():
+            docker_run = Mock()
+            with self.subTest(kind=inputs.name), patch.dict(self.globals['_HOST_ENV'], docker_run=docker_run):
+                self.globals['_build_power'](out, inputs, 'image')
+                calls = docker_run.call_args_list
+                self.assertEqual([c.args[1][1] for c in calls], [
+                    '/project/drivers/soc/power/compile.py',
+                    '/project/drivers/soc/power/pump/compile.py',
+                    '/project/drivers/board/piano/pen-charger/compile.py',
+                ])
+                header = inputs / 'mipps_keys_local.h'
+                expected = ('-v', f'{header.resolve()}:/build/mipps-keys/mipps_keys_local.h:ro')
+                for i, call in enumerate(calls):
+                    enabled = present and i == 0
+                    mounts = call.kwargs['mounts']
+                    bindings = [(flag, m) for flag, m in zip(mounts, mounts[1:]) if 'mipps_keys_local.h' in m]
+                    self.assertEqual(bindings, [expected] if enabled else [])
+                    env = [v for v in call.kwargs['env'] if v.startswith('PIANO_MIPPS_KEYS_')]
+                    expected_env = ['PIANO_MIPPS_KEYS_MODE=none'] if i == 0 else []
+                    if enabled:
+                        expected_env = ['PIANO_MIPPS_KEYS_MODE=external', 'PIANO_MIPPS_KEYS_DIR=/build/mipps-keys']
+                    self.assertEqual(env, expected_env)
+                self.assertFalse(list(out.rglob('mipps_keys_local.h')))
+
+    def test_mipps_include_requires_a_regular_header(self):
+        main = runpy.run_path(str(REPO / 'drivers/soc/power/compile.py'))['main']
+        compile_driver = Mock()
+        cases = list(self.mipps_inputs())
+        with patch.object(Path, 'mkdir'), patch.dict(main.__globals__, __file__=str(self.root / 'compile.py'),
+                                                      write_board_header=Mock(return_value=True)), \
+                patch.object(runpy, 'run_path', return_value={'compile_driver': compile_driver}), \
+                patch.object(sys, 'argv', ['compile.py']), patch.dict(os.environ, clear=True):
+            main()
+            compile_driver.assert_called_once()
+            self.assertEqual(compile_driver.call_args.kwargs['extra_flags'], ())
+            default = compile_driver.call_args.args[2]
+            self.assertFalse(any('mipps-keys' in str(path) for path in default))
+            self.assertEqual(compile_driver.call_args.kwargs['defines'], ['PIANO_DISABLE_LOCAL_MIPPS_KEYS=1'])
+            for inputs, present in cases:
+                with self.subTest(kind=inputs.name):
+                    os.environ.update(PIANO_MIPPS_KEYS_MODE='external', PIANO_MIPPS_KEYS_DIR=str(inputs))
+                    compile_driver.reset_mock()
+                    if not present:
+                        with self.assertRaisesRegex(SystemExit, 'regular file'):
+                            main()
+                        compile_driver.assert_not_called()
+                        continue
+                    main()
+                    compile_driver.assert_called_once()
+                    name, _, includes = compile_driver.call_args.args
+                    self.assertEqual(name, 'PianoPower')
+                    expected = default.copy()
+                    expected.insert(expected.index(Path('/build/power')), inputs)
+                    self.assertEqual(includes, expected)
+                    options = compile_driver.call_args.kwargs
+                    self.assertTrue(options['private'])
+                    self.assertTrue(options['redact_diagnostics'])
+                    self.assertEqual(options['extra_flags'], ('-fno-caret-diagnostics',))
+                    self.assertEqual(options['defines'], [f'PIANO_MIPPS_KEYS_HEADER="{inputs}/mipps_keys_local.h"'])
+            local = self.root / 'mipps_keys_local.h'
+            os.environ['PIANO_MIPPS_KEYS_MODE'] = 'repo'
+            with self.assertRaisesRegex(SystemExit, 'regular file'):
+                main()
+            local.symlink_to(self.root / 'regular/mipps_keys_local.h')
+            with self.assertRaisesRegex(SystemExit, 'regular file'):
+                main()
+            local.unlink()
+            local.write_text('// synthetic local')
+            os.environ['PIANO_MIPPS_KEYS_DIR'] = str(self.root / 'regular')
+            main()
+            self.assertEqual(compile_driver.call_args.args[2], default)
+            self.assertTrue(compile_driver.call_args.kwargs['private'])
+            self.assertTrue(compile_driver.call_args.kwargs['redact_diagnostics'])
+            self.assertEqual(compile_driver.call_args.kwargs['defines'], [f'PIANO_MIPPS_KEYS_HEADER="{local}"'])
+            self.assertEqual(compile_driver.call_args.kwargs['extra_flags'], ('-fno-caret-diagnostics',))
+            del os.environ['PIANO_MIPPS_KEYS_DIR']
+            for mode in ('unknown', 'external'):
+                os.environ['PIANO_MIPPS_KEYS_MODE'] = mode
+                with self.assertRaisesRegex(SystemExit, 'Invalid MiPPS'):
+                    main()
+
+    def test_mipps_clang_ignores_a_transient_repo_header(self):
+        power = REPO / 'drivers/soc/power'
+        main = runpy.run_path(str(power / 'compile.py'))['main']
+        here = self.root / 'repo'
+        here.mkdir()
+        shutil.copyfile(power / 'McaPump.h', here / 'McaPump.h')
+        (here / 'IOKit').mkdir()
+        (here / 'IOKit/IOLib.h').touch()
+        (here / 'Sm8750TlmmPins.h').touch()
+        main.__globals__['write_board_header'](REPO / 'boards/piano/board.toml', here / 'PianoPowerBoard.h')
+        external = self.root / 'mipps-keys'
+        external.mkdir()
+        (external / 'mipps_keys_local.h').write_text('#define SYNTHETIC_EXTERNAL 1\n')
+        transient = here / 'mipps_keys_local.h'
+        compile_driver = Mock()
+        with patch.dict(main.__globals__, __file__=str(here / 'compile.py'), write_board_header=Mock(),
+                        Path=lambda value: self.root / 'work' if value == '/build/power' else Path(value)), \
+                patch.object(runpy, 'run_path', return_value={'compile_driver': compile_driver}), \
+                patch.object(sys, 'argv', ['compile.py']), patch.dict(os.environ, PIANO_MIPPS_KEYS_DIR=str(external)):
+            for mode in ('none', 'external'):
+                with self.subTest(mode=mode):
+                    os.environ['PIANO_MIPPS_KEYS_MODE'] = mode
+                    main()
+                    defines = compile_driver.call_args.kwargs['defines']
+                    transient.write_text('#error Transient repo header was included\n')
+                    result = subprocess.run(
+                        ['clang++', '-std=c++20', '-E', '-dM', '-x', 'c++', '-I', here, '-I', power,
+                         '-I', power / 'protocol', '-I', power / 'Sm8750Power',
+                         *[f'-D{value}' for value in defines], '-'],
+                        input='#include "McaPump.h"\n', capture_output=True, text=True)
+                    transient.unlink()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    enabled = mode == 'external'
+                    self.assertIn(f'#define PIANO_HAS_LOCAL_MIPPS_KEYS {int(enabled)}', result.stdout)
+                    self.assertEqual('#define SYNTHETIC_EXTERNAL 1' in result.stdout, enabled)
+
+    def test_mipps_stray_work_header_blocks_compilation(self):
+        main = runpy.run_path(str(REPO / 'drivers/soc/power/compile.py'))['main']
+        work = self.root / 'power'
+        work.mkdir()
+        stray = work / 'mipps_keys_local.h'
+        stray.write_text('// stray')
+        (self.root / stray.name).write_text('// external')
+
+        def container_path(value):
+            return work if value == '/build/power' else Path(value)
+
+        with patch.dict(main.__globals__, Path=container_path), patch.object(sys, 'argv', ['compile.py']), \
+                patch.dict(os.environ, PIANO_MIPPS_KEYS_DIR=str(self.root)):
+            with self.assertRaisesRegex(SystemExit, 'Unexpected MiPPS'):
+                main()
+            stray.unlink()
+            stray.symlink_to('missing')
+            with self.assertRaisesRegex(SystemExit, 'Unexpected MiPPS'):
+                main()
+
+    def test_mipps_fresh_objects_are_private_under_normal_umask(self):
+        main = runpy.run_path(str(REPO / 'drivers/soc/power/compile.py'))['main']
+        with patch.object(Path, 'read_text', return_value=''):
+            compile_driver = runpy.run_path(str(REPO / 'tools/build-support/drivers.py'))['compile_driver']
+        inputs = self.root / 'inputs'
+        inputs.mkdir()
+        (inputs / 'mipps_keys_local.h').write_text('// synthetic')
+        old_mask = os.umask(0o022)
+        self.addCleanup(os.umask, old_mask)
+        out = self.root / 'objects'
+        out.mkdir()
+        (out / 'PianoPower.json').write_text('{}')
+        recipe = json.dumps(dict(file='input.cpp', directory=str(self.root),
+                                 arguments=['clang++', 'input.cpp', '-o', 'output.o']))
+
+        def compiler(command, **kwargs):
+            obj = Path(command[command.index('-o') + 1])
+            obj.write_bytes(b'synthetic')
+            self.assertEqual(obj.stat().st_mode & 0o777, 0o600)
+            obj.chmod(0o644)
+            return subprocess.CompletedProcess(command, 0)
+
+        def compile_power(*args, **kwargs):
+            self.assertTrue(kwargs['private'])
+            compile_driver(*args, **kwargs, destination=out)
+
+        with patch.dict(main.__globals__, __file__=str(self.root / 'compile.py'), write_board_header=Mock(),
+                        Path=lambda value: self.root / 'power' if value == '/build/power' else Path(value)), \
+                patch.dict(compile_driver.__globals__, stage_common_headers=Mock(), MACOS_SDK=self.root / 'none'), \
+                patch.object(runpy, 'run_path', return_value={'compile_driver': compile_power}), \
+                patch.object(Path, 'read_text', return_value=recipe), patch.object(subprocess, 'run', compiler), \
+                patch.dict(os.environ, JOBS='1', PIANO_MIPPS_KEYS_DIR=str(inputs)), \
+                patch.object(sys, 'argv', ['compile.py']), redirect_stdout(io.StringIO()):
+            main()
+        self.assertEqual(os.umask(0o022), 0o022)
+        target = out / 'PianoPower'
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+        objects = list(target.glob('*.o'))
+        self.assertTrue(objects)
+        for path in [*objects, target / 'objects.json', out / 'PianoPower.json']:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
+
+    def test_mipps_private_cache_is_scoped_to_power(self):
+        for inputs, present in self.mipps_inputs():
+            cache = dict(resolve=product_cache.resolve, restore_tree=Mock(return_value=None), store_tree=Mock())
+            out = self.root / 'output' / inputs.name
+            with self.subTest(kind=inputs.name), patch.dict(
+                    self.globals, product_cache_tools=lambda: cache, ensure_driver_compile_env=Mock(),
+                    in_container=Mock()):
+                versions = {'power': self.globals['power_version'](inputs), 'thermal': 'b'}
+                self.globals['ensure_driver_groups'](out, inputs, versions)
+                for operation in ('restore_tree', 'store_tree'):
+                    self.assertEqual([(c.args[1], c.kwargs['private']) for c in cache[operation].call_args_list],
+                                     [('drivers/power', present), ('drivers/thermal', False)])
+                self.assertFalse(list((out / 'driver-inputs').rglob('mipps_keys_local.h')))
+
+    def test_mipps_clang_diagnostics_omit_header_source(self):
+        header = self.root / 'mipps_keys_local.h'
+        token = 'SYNTHETIC_MIPPS_MARKER'
+        header.write_text(f'int broken = ; // {token}\n')
+        source = self.root / 'probe.cpp'
+        source.write_text('#include "mipps_keys_local.h"\n')
+        control = subprocess.run(['clang++', '-fsyntax-only', source], capture_output=True, text=True)
+        self.assertNotEqual(control.returncode, 0)
+        self.assertIn(token, control.stderr)
+
+        # Run the real driver command builder with a minimal recipe and no container or ccache.
+        with patch.object(Path, 'read_text', return_value=''):
+            compile_driver = runpy.run_path(str(REPO / 'tools/build-support/drivers.py'))['compile_driver']
+        recipe = json.dumps(dict(file='input.cpp', directory=str(self.root),
+                                 arguments=['clang++', '-fsyntax-only', 'input.cpp']))
+        run = subprocess.run
+
+        def clang(command, **kwargs):
+            self.assertEqual(command[-1], '-fno-caret-diagnostics')
+            return run(command[1:], **kwargs)
+
+        with patch.dict(compile_driver.__globals__, stage_common_headers=Mock(), MACOS_SDK=self.root / 'none'), \
+                patch.object(Path, 'read_text', return_value=recipe), patch.object(subprocess, 'run', clang), \
+                patch.dict(os.environ, JOBS='1'):
+            with self.assertRaises(SystemExit) as error:
+                compile_driver('PianoPower', [source], destination=self.root, extra_flags=('-fno-caret-diagnostics',))
+            self.assertIn('mipps_keys_local.h', str(error.exception))
+            self.assertIn('error:', str(error.exception))
+            self.assertNotIn(token, str(error.exception))
+            header.write_text(f'#error {token}\n')
+            with self.assertRaisesRegex(SystemExit, 'Private diagnostics suppressed') as failure:
+                compile_driver('PianoPower', [source], destination=self.root, extra_flags=('-fno-caret-diagnostics',),
+                               private=True, redact_diagnostics=True)
+            self.assertNotIn(token, str(failure.exception))
+
+    def test_mipps_local_header_takes_precedence_and_keeps_cache_private(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers'])
+        build = runpy.run_path(str(repo / 'tools/build'))['ensure_driver_groups'].__globals__
+        inputs = self.root / 'inputs'
+        inputs.mkdir()
+        base = build['power_version']()
+        local = repo / 'drivers/soc/power/mipps_keys_local.h'
+        local.write_text('// synthetic local')
+        version = build['power_version']()
+        self.assertNotEqual(version, base)
+        self.assertTrue(build['_power_mipps_identity'](inputs).keyed)
+        cache = dict(resolve=product_cache.resolve, restore_tree=Mock(return_value=None), store_tree=Mock())
+        with patch.dict(build, product_cache_tools=lambda: cache, ensure_driver_compile_env=Mock(), in_container=Mock()):
+            for external in (False, True):
+                if external:
+                    (inputs / local.name).write_text('// synthetic shadowed')
+                self.assertEqual(build['power_version'](inputs), version)
+                build['ensure_driver_groups'](self.root / str(external), inputs, {'power': version})
+                for op in ('restore_tree', 'store_tree'):
+                    self.assertTrue(cache[op].call_args.kwargs['private'])
+                for call in build['in_container'].call_args_list:
+                    self.assertNotIn('extra_mounts', call.kwargs)
+                    if call.args[3] == '/project/drivers/soc/power/compile.py':
+                        self.assertEqual(call.kwargs['extra_env'], ('PIANO_MIPPS_KEYS_MODE=repo',))
+                    else:
+                        self.assertNotIn('extra_env', call.kwargs)
+        local.write_text('// changed local')
+        self.assertNotEqual(build['power_version'](inputs), version)
+        local.unlink()
+        local.symlink_to(inputs / local.name)
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            build['power_version'](inputs)
+
+    def test_mipps_late_arrival_cannot_change_verified_mount(self):
+        snapshot = self.globals['_power_mipps_identity'](self.root)
+        (self.root / 'mipps_keys_local.h').write_text('// late arrival')
+        with patch.dict(self.globals, in_container=Mock()):
+            with self.assertRaisesRegex(RuntimeError, 'selection changed'):
+                self.globals['_build_power'](self.root / 'output', self.root, 'image', mipps_snapshot=snapshot)
+            self.globals['in_container'].assert_not_called()
+
+    def test_mipps_changes_abort_before_publishing_power(self):
+        out = self.root / 'out'
+        header = self.root / 'mipps_keys_local.h'
+        stamp = self.globals['_driver_stamp'](out, 'power')
+        cache = dict(resolve=product_cache.resolve, restore_tree=Mock(return_value=None), store_tree=Mock())
+        for when in ('before', 'preparing', 'during'):
+            with self.subTest(when=when):
+                header.unlink(missing_ok=True)
+                if when == 'during':
+                    header.write_text('// original')
+                versions = {'power': self.globals['power_version'](self.root)}
+
+                def change(*args, **kwargs):
+                    header.write_text('// changed')
+
+                if when == 'before':
+                    change()
+                prepare = change if when == 'preparing' else Mock()
+                build = Mock(side_effect=change)
+                with patch.dict(self.globals, product_cache_tools=lambda: cache, ensure_driver_compile_env=prepare,
+                                in_container=build), self.assertRaisesRegex(RuntimeError, 'Power inputs changed'):
+                    self.globals['ensure_driver_groups'](out, self.root, versions)
+                self.assertEqual(build.called, when == 'during')
+                cache['store_tree'].assert_not_called()
+                self.assertFalse(stamp.exists())
+
+    def test_mipps_header_replaced_with_symlink_before_open_is_rejected(self):
+        header = self.root / 'mipps_keys_local.h'
+        header.write_bytes(b'A')
+        target = self.root / 'target.h'
+        target.write_bytes(b'B')
+        open_file = os.open
+
+        def swap(path, flags):
+            self.assertEqual(path, header)
+            header.unlink()
+            header.symlink_to(target)
+            return open_file(path, flags)
+
+        with patch.object(os, 'open', swap), self.assertRaises(OSError) as failure:
+            self.globals['_power_mipps_identity'](self.root)
+        self.assertEqual(failure.exception.errno, errno.ELOOP)
+
+    def test_mipps_reverting_a_header_during_compilation_does_not_publish(self):
+        header = self.root / 'mipps_keys_local.h'
+        header.write_bytes(b'A')
+        out = self.root / 'out'
+        versions = {'power': self.globals['power_version'](self.root)}
+        cache = dict(resolve=product_cache.resolve, restore_tree=Mock(return_value=None), store_tree=Mock())
+        for replace in (False, True):
+            def change(_out, _inputs, _image, script, **kwargs):
+                if script != '/project/drivers/soc/power/compile.py':
+                    return
+                before = header.stat()
+                header.write_bytes(b'B')
+                if replace:
+                    other = self.root / 'replacement'
+                    other.write_bytes(b'A')
+                    other.replace(header)
+                else:
+                    header.write_bytes(b'A')
+                    os.utime(header, ns=(before.st_atime_ns, before.st_mtime_ns + 1000000000))
+
+            with self.subTest(replace=replace), patch.dict(
+                    self.globals, product_cache_tools=lambda: cache, ensure_driver_compile_env=Mock(), in_container=change):
+                with self.assertRaisesRegex(RuntimeError, 'Power inputs changed during compilation'):
+                    self.globals['ensure_driver_groups'](out, self.root, versions)
+                self.assertEqual(self.globals['power_version'](self.root), versions['power'])
+                self.assertFalse(self.globals['_driver_stamp'](out, 'power').exists())
+                cache['store_tree'].assert_not_called()
+
+    def test_mipps_interrupted_build_invalidates_old_stamps(self):
+        out = self.root / 'out'
+        old = self.globals['power_version']()
+        stamps = [self.globals['_driver_stamp'](out, group) for group in ('power', 'thermal')]
+        stamps[0].parent.mkdir(parents=True)
+        for stamp in stamps:
+            stamp.write_text(old)
+        header = self.root / 'mipps_keys_local.h'
+        header.write_text('// synthetic')
+        versions = {'power': self.globals['power_version'](self.root), 'thermal': 'new'}
+        cache = dict(resolve=product_cache.resolve, restore_tree=Mock(return_value=None), store_tree=Mock())
+
+        def interrupt(_out, _inputs, _image, script, *args, **kwargs):
+            self.assertFalse(any(stamp.exists() for stamp in stamps))
+            if script == '/project/drivers/soc/power/compile.py':
+                raise InterruptedError
+
+        with patch.dict(self.globals, product_cache_tools=lambda: cache, ensure_driver_compile_env=Mock(),
+                        in_container=interrupt, _artifacts_present=lambda items: True):
+            with self.assertRaises(InterruptedError):
+                self.globals['ensure_driver_groups'](out, self.root, versions)
+            cache['store_tree'].assert_not_called()
+            header.unlink()
+            cache['restore_tree'].reset_mock()
+            cache['restore_tree'].return_value = {}
+            self.globals['ensure_driver_groups'](out, self.root, {'power': old})
+            cache['restore_tree'].assert_called_once()
+            self.assertEqual(stamps[0].read_text(), old)
+
+    def test_mipps_rejects_inputs_under_any_shared_mount(self):
+        out = self.root / 'output'
+        repo = self.root / 'repo'
+        with patch.dict(self.globals, REPO=repo, in_container=Mock(), product_cache_tools=Mock()):
+            for shared in (out, repo):
+                inputs = shared / 'inputs'
+                inputs.mkdir(parents=True)
+                (inputs / 'mipps_keys_local.h').write_text('// synthetic')
+                alias = self.root / (shared.name + '-alias')
+                alias.symlink_to(inputs)
+                with self.assertRaisesRegex(ValueError, 'MiPPS'):
+                    self.globals['_build_power'](out, alias, 'image')
+                with self.assertRaisesRegex(ValueError, 'MiPPS'):
+                    self.globals['ensure_driver_groups'](out, alias, {'thermal': 'v'})
+            self.globals['in_container'].assert_not_called()
+            self.globals['product_cache_tools'].assert_not_called()
+        argv = ['tools/build', 'stage0', '--inputs', str(out / 'inputs'), '--output', str(out)]
+        with patch.object(sys, 'argv', argv), patch.object(sys, 'stderr', io.StringIO()) as err, \
+                patch.dict(self.globals, _dispatch=Mock()), patch.dict(os.environ), self.assertRaises(SystemExit):
+            self.globals['main']()
+        self.assertIn('MiPPS', err.getvalue())
 
     def test_driver_groups_table_drives_versions_artifacts_stamps_and_dispatch(self):
         self.assertIn('DriverGroup', self.globals)
@@ -2113,7 +2753,7 @@ class DriverGroupRegistryTest(unittest.TestCase):
             self.globals['ensure_driver_groups'](out, inputs, {'synth': 'a' * 64})
             self.assertEqual(len(built), 2)
 
-            # Failed build -> does not overwrite stamp or publish cache entry.
+            # Failed build -> invalidates the old stamp and publishes no cache entry.
             def fail_build(*_a):
                 raise RuntimeError('compile failed')
             failing = DriverGroup(
@@ -2124,7 +2764,7 @@ class DriverGroupRegistryTest(unittest.TestCase):
             self.globals['DRIVER_GROUP_BY_NAME'] = {**orig_by_name, 'synth': failing}
             with self.assertRaisesRegex(RuntimeError, 'compile failed'):
                 self.globals['ensure_driver_groups'](out, inputs, {'synth': 'b' * 64})
-            self.assertEqual((out / 'native-kexts/synth-inputs.sha256').read_text(), 'a' * 64)
+            self.assertFalse((out / 'native-kexts/synth-inputs.sha256').exists())
             self.assertEqual(len(stored), 2)
         finally:
             self.globals['DRIVER_GROUPS'] = orig_groups
@@ -2452,6 +3092,48 @@ class BootPublicationTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.build_ns = runpy.run_path(str(REPO / 'tools/build'))
         self.pack_ns = runpy.run_path(str(REPO / 'tools/installer-pack'))
+
+    def test_mipps_boot_publication_protects_stages_batches_and_copies(self):
+        out = self.root / 'out'
+        out.mkdir()
+        inputs = self.root / 'inputs'
+        inputs.mkdir()
+        header = inputs / 'mipps_keys_local.h'
+        header.write_text('// synthetic')
+        pack = self.build_ns['pack_boot']
+        filename = 'boot-esp.img'
+
+        def fake_pack(_image, _command, *, mounts, **kwargs):
+            self.assertIn('PIANO_PRIVATE_BOOT=1', kwargs['env'])
+            stage = Path(next(m.split(':')[0] for m in mounts if m.endswith(':/boot-output')))
+            for name in ('BOOT.BIN', filename):
+                (stage / name).write_bytes(b'synthetic')
+                (stage / name).chmod(0o644)
+            header.unlink()
+
+        with patch.dict(pack.__globals__, linux_release=Mock(return_value={'dtb': b''}), container_image=Mock()), \
+                patch.dict(pack.__globals__['_HOST_ENV'], docker_run=fake_pack), redirect_stdout(io.StringIO()):
+            (out / 'kernelcollection.link-version').write_text('version keyed')
+            pack(out, inputs, None, None, esp=True, collection_ver='version', private=True)
+        batch = out / 'boot-products/current'
+        stage = self.root / 'stage'
+        stage.mkdir()
+        for name in ('BOOT.BIN', filename):
+            for parent in (out, batch):
+                self.assertEqual((parent / name).stat().st_mode & 0o777, 0o400)
+            (batch / name).chmod(0o444)
+            (stage / name).write_bytes(b'synthetic')
+        manifest = batch / 'manifest.json'
+        revision = json.loads(manifest.read_text()).get('revision')
+        publish = self.build_ns['publish_boot']
+        publish(stage, out, filename, True, revision=revision, private=True)
+        for name in ('BOOT.BIN', filename):
+            for parent in (stage, out, batch):
+                self.assertEqual((parent / name).stat().st_mode & 0o777, 0o400)
+        self.assertEqual(manifest.stat().st_mode & 0o777, 0o444)
+        (stage / 'boot.img').write_bytes(b'embedded')
+        publish(stage, out, 'boot.img', False, private=True)
+        self.assertEqual((out / 'boot.img').stat().st_mode & 0o777, 0o400)
 
     def test_publish_boot_creates_immutable_batch_and_rejects_mixed_pair(self):
         publish_boot = self.build_ns['publish_boot']

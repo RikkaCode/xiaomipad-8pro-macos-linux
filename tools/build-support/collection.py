@@ -420,9 +420,11 @@ def main():
         env = dict(os.environ, KC_NATIVE_PLACEMENT='best-fit', KC_SEGADDRS_JSON=str(layout))
         command = ['python3', KC_DIR / 'kc-build273.py', normalized, kernel, candidate,
                    '--copyrights', copyrights_file, '--keep', *keep, '--native', *specs]
-        with (Path('/build') / f'collection{suffix}.log').open('w') as report:
+        log = Path('/build') / f'collection{suffix}.log'
+        log.unlink(missing_ok=True)
+        with log.open('x') as report:
             subprocess.run(command, env=env, check=True, stdout=report, stderr=subprocess.STDOUT)
-        for line in (Path('/build') / f'collection{suffix}.log').read_text().splitlines():
+        for line in log.read_text().splitlines():
             if 'problem slots' in line and not line.endswith(': 0 problem slots'):
                 raise ValueError(line)
         compacted = staging / 'collection.compact.bin'
@@ -439,4 +441,5 @@ def main():
 
 
 if __name__ == '__main__':
+    os.umask(0o077)
     main()

@@ -61,14 +61,16 @@ def replace_exact(text, old, new, label):
 
 
 def _compile_objects(name, sources, target, includes=(), defines=(),
-                     c_recipe='bsd/DEVELOPMENT/bsd_init.o.json'):
+                     c_recipe='bsd/DEVELOPMENT/bsd_init.o.json', extra_flags=(), private=False, redact_diagnostics=False):
     tree = WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837'
     recipes = {
         suffix: json.JSONDecoder().raw_decode((tree / rel).read_text())[0]
         for suffix, rel in (('.cpp', 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'), ('.c', c_recipe))
     }
     target = Path(target)
-    target.mkdir(parents=True, exist_ok=True)
+    target.mkdir(mode=0o700 if private else 0o777, parents=True, exist_ok=True)
+    if private:
+        target.chmod(0o700)
     env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers')
     env.pop('SDKROOT', None)
     jobs = max(1, int(os.environ.get('JOBS', '8')))
@@ -101,8 +103,14 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
         command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
                     '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
                     '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers']
+        command.extend(extra_flags)
         result = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True, env=env)
+        if private and destination.exists():
+            destination.chmod(0o600)
         if result.returncode:
+            # Clang can quote tokens even when caret diagnostics are disabled.
+            if redact_diagnostics:
+                raise SystemExit(f'{name} compilation failed. Private diagnostics suppressed.')
             raise SystemExit(result.stdout + result.stderr)
         return str(destination)
 
@@ -111,17 +119,22 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
             objects = list(pool.map(build_one, sources))
     else:
         objects = [build_one(s) for s in sources]
-    (target / 'objects.json').write_text(json.dumps(objects, indent=1) + '\n')
+    manifest = target / 'objects.json'
+    manifest.write_text(json.dumps(objects, indent=1) + '\n')
+    if private:
+        manifest.chmod(0o600)
     print(f'{name}: {len(objects)} object(s) in {target}')
 
 
-def compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=OUTPUT):
+def compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=OUTPUT,
+                   extra_flags=(), private=False, redact_diagnostics=False):
     stage_common_headers()
     if MACOS_SDK.is_dir():
         sdk_headers()
     target = destination / name
     shutil.rmtree(target, ignore_errors=True)
-    _compile_objects(name, [*sources, GLUE], target, includes=includes, defines=defines)
+    _compile_objects(name, [*sources, GLUE], target, includes=includes, defines=defines,
+                     extra_flags=extra_flags, private=private, redact_diagnostics=redact_diagnostics)
     objects = target / 'objects.json'
     if name == 'Sm8750Gpu':
         run('python3', SUPPORT / 'coalesce-weak.py', objects, target / 'coalesced')
@@ -132,7 +145,13 @@ def compile_driver(name, sources, includes=(), defines=(), descriptor=None, dest
     if name in ('NativeUfs', 'Sm8750Dwc3'):
         spec.setdefault('libraries', {})['org.piano.driver.ARMPlatformStandIn'] = '1.0.0'
     spec['objects'] = str(objects)
-    (destination / (name + '.json')).write_text(json.dumps(spec, indent=2) + '\n')
+    descriptor_path = destination / (name + '.json')
+    if private:
+        descriptor_path.unlink(missing_ok=True)
+        descriptor_path.touch(mode=0o600, exist_ok=False)
+    descriptor_path.write_text(json.dumps(spec, indent=2) + '\n')
+    if private:
+        descriptor_path.chmod(0o600)
 
 
 def _ensure_link(dst, src):

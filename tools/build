@@ -13,6 +13,7 @@ import runpy
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -139,21 +140,22 @@ def build_jobs(requested=None):
     return _HOST_ENV['build_jobs'](requested)
 
 
-def in_container(output, inputs, image, script, *args, extra_env=()):
+def in_container(output, inputs, image, script, *args, extra_env=(), extra_mounts=()):
     jobs = build_jobs()
-    extra_mounts = []
+    sdk_mounts = []
     mac_sdk = (inputs / PIN['mac_sdk']['directory']).resolve()
     if (mac_sdk / 'SDKSettings.json').is_file():
-        extra_mounts += ['-v', f'{mac_sdk}:/macos-sdk:ro', '-e', 'MACOS_SDK=/macos-sdk']
+        sdk_mounts += ['-v', f'{mac_sdk}:/macos-sdk:ro', '-e', 'MACOS_SDK=/macos-sdk']
     ios_sdk = (inputs / PIN['sdk']['directory']).resolve()
     if (ios_sdk / 'SDKSettings.json').is_file():
-        extra_mounts += ['-v', f'{ios_sdk}:/ios-sdk:ro', '-e', 'IOS_SDK=/ios-sdk']
+        sdk_mounts += ['-v', f'{ios_sdk}:/ios-sdk:ro', '-e', 'IOS_SDK=/ios-sdk']
     workdir = '/build/builder' if (output / 'builder').is_dir() else '/build'
     _HOST_ENV['docker_run'](
         image,
         ['python3', str(Path('/project/tools/build-support') / script), *args],
         jobs=jobs,
-        mounts=['-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', *extra_mounts, *compile_cache_args(inputs)],
+        mounts=['-v', f'{output}:/build', '-v', f'{REPO}:/project:ro',
+                *sdk_mounts, *extra_mounts, *compile_cache_args(inputs)],
         workdir=workdir,
         env=['HOME=/build', f'BOARD={os.environ.get("BOARD", "piano")}', 'PYTHONDONTWRITEBYTECODE=1',
              'SOURCE_DATE_EPOCH=1794009600', 'ZERO_AR_DATE=1', f'JOBS={jobs}', *extra_env],
@@ -381,27 +383,103 @@ def input_version():
     return state.hexdigest()
 
 
-def power_version():
+def _mipps_keys_path(inputs):
+    if inputs is None:
+        return None
+    p = Path(inputs) / 'mipps_keys_local.h'
+    return p if p.is_file() and not p.is_symlink() else None
+
+
+def _repo_mipps_keys_path():
+    p = REPO / 'drivers/soc/power/mipps_keys_local.h'
+    if p.is_symlink():
+        raise ValueError('The repository MiPPS header must not be a symlink')
+    return p if p.is_file() else None
+
+
+def _read_mipps_header(path):
+    def identity(st):
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as header:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError('MiPPS header must be a regular file')
+        data = header.read()
+        signature = identity(before)
+        if signature != identity(os.fstat(fd)) or signature != identity(path.lstat()):
+            raise RuntimeError('MiPPS header changed while reading')
+    return signature, data
+
+
+@dataclass(frozen=True, repr=False)
+class _MippsSnapshot:
+    local: Path | None = None
+    external: Path | None = None
+    signature: tuple = ()
+    digest: bytes = b''
+
+    @property
+    def keyed(self):
+        return self.local is not None or self.external is not None
+
+
+def _select_mipps_header(inputs):
+    # Match standalone quoted-include precedence. Fingerprint the same bytes used for the power version.
+    local = _repo_mipps_keys_path()
+    external = None if local else _mipps_keys_path(inputs)
+    if not (local or external):
+        return _MippsSnapshot(), b''
+    signature, data = _read_mipps_header(local or external)
+    return _MippsSnapshot(local, external, signature, hashlib.sha256(data).digest()), data
+
+
+def _power_mipps_identity(inputs):
+    return _select_mipps_header(inputs)[0]
+
+
+def _validate_mipps_keys_isolation(output, inputs):
+    if header := _mipps_keys_path(inputs):
+        resolved = header.resolve()
+        if resolved.is_relative_to(output.resolve()) or resolved.is_relative_to(REPO.resolve()):
+            raise ValueError('Keep the external MiPPS header outside the output and source directories')
+
+
+def _power_version_and_mipps(inputs):
     board = load_board()
     # [power] includes [power.pump]; the pump driver also reads [usb.host] and checks [thermal] connector names;
     # the board pen charger driver reads [stylus.charger] and links PianoPower.
-    inputs = {
+    board_inputs = {
         'power': board['power'],
         'usb_host': board['usb']['host'],
         'thermal_connectors': sorted(c['name'] for c in board['thermal']['connectors']),
         'stylus_charger': board['stylus']['charger'],
     }
-    state = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode())
+    state = hashlib.sha256(json.dumps(board_inputs, sort_keys=True).encode())
+    power = REPO / 'drivers/soc/power'
+    repo_header = power / 'mipps_keys_local.h'
     files = []
-    for root in (REPO / 'drivers/soc/power', board_driver('pen-charger')):
+    for root in (power, board_driver('pen-charger')):
         files += [p for p in sources(root)
-                  if 'tests' not in p.relative_to(root).parts
+                  if p != repo_header and 'tests' not in p.relative_to(root).parts
                   and p.suffix in ('.cpp', '.c', '.h', '.inc', '.json', '.py')]
     files += sources(REPO / 'drivers/common/tlmm', '*.h', recursive=False)
+    snapshot, header_data = _select_mipps_header(inputs)
+    if snapshot.local:
+        files.append(repo_header)
+        files.sort()
     state.update(compiler_inputs_tools()['compiler_inputs']('power'))
     for path in files:
-        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
-    return state.hexdigest()
+        data = header_data if path == repo_header else path.read_bytes()
+        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + data + b'\0')
+    if snapshot.external:
+        state.update(b'mipps_keys_local.h\0' + header_data + b'\0')
+    return state.hexdigest(), snapshot
+
+
+def power_version(inputs=None):
+    return _power_version_and_mipps(inputs)[0]
 
 
 @functools.cache
@@ -534,8 +612,20 @@ def _build_audio(output, inputs, image):
     in_container(output, inputs, image, '/project/drivers/soc/audio-output/compile.py')
 
 
-def _build_power(output, inputs, image):
-    in_container(output, inputs, image, '/project/drivers/soc/power/compile.py')
+def _build_power(output, inputs, image, *, mipps_snapshot=None):
+    _validate_mipps_keys_isolation(output, inputs)
+    selected = _power_mipps_identity(inputs)
+    if mipps_snapshot is not None and selected != mipps_snapshot:
+        raise RuntimeError('MiPPS header selection changed before compilation')
+    mipps_keys = selected.external
+    power_compile = '/project/drivers/soc/power/compile.py'
+    if mipps_keys:
+        in_container(output, inputs, image, power_compile,
+                     extra_mounts=('-v', f'{mipps_keys.resolve()}:/build/mipps-keys/mipps_keys_local.h:ro'),
+                     extra_env=('PIANO_MIPPS_KEYS_MODE=external', 'PIANO_MIPPS_KEYS_DIR=/build/mipps-keys'))
+    else:
+        mode = 'repo' if selected.local else 'none'
+        in_container(output, inputs, image, power_compile, extra_env=(f'PIANO_MIPPS_KEYS_MODE={mode}',))
     in_container(output, inputs, image, '/project/drivers/soc/power/pump/compile.py')
     pen_compile = '/project/' + board_driver('pen-charger').relative_to(REPO).as_posix() + '/compile.py'
     in_container(output, inputs, image, pen_compile)
@@ -564,7 +654,7 @@ DRIVER_GROUPS = (
     DriverGroup('audio', ('PianoAdsp', 'PianoAudio', 'PianoAudioOutput'),
                 lambda inputs: audio_tools()['version'](inputs), builder='custom', custom_build=_build_audio),
     DriverGroup('power', ('PianoPower', 'PianoPump', 'PianoPenCharger'),
-                lambda _inputs: power_version(), builder='custom', custom_build=_build_power),
+                lambda inputs: power_version(inputs), builder='custom', custom_build=_build_power),
     DriverGroup('keyboard', ('PianoKeyboard',), lambda inputs: keyboard_version(inputs),
                 builder='custom', custom_build=_build_keyboard),
     DriverGroup('torch', ('Sm8750Torch',), lambda _inputs: extra_version('torch')),
@@ -576,10 +666,10 @@ DRIVER_GROUP_BY_NAME = {g.name: g for g in DRIVER_GROUPS}
 DRIVER_MODULES = {g.name: list(g.modules) for g in DRIVER_GROUPS if not g.always_enabled}
 
 
-def driver_versions(inputs=None):
+def driver_versions(inputs=None, *, power_ver=None):
     modules = set(runpy.run_path(str(REPO / 'tools/build-support/collection.py'))['MODULES'])
     return {
-        spec.name: spec.version_fn(inputs)
+        spec.name: power_ver if spec.name == 'power' and power_ver is not None else spec.version_fn(inputs)
         for spec in DRIVER_GROUPS
         if spec.always_enabled or not modules.isdisjoint(spec.modules)
     }
@@ -630,20 +720,31 @@ def _driver_cache_category(group, persistent=False):
 
 
 def ensure_driver_groups(output, inputs, versions, persistent=False):
+    _validate_mipps_keys_isolation(output, inputs)
     pc = product_cache_tools()
     cache_root = pc['resolve'](inputs)
     image = PIN['container']['image']
-    missing = []
+    missing = {}
     for group, ver in versions.items():
         items = _driver_artifacts(output, group, persistent)
         stamp = _driver_stamp(output, group, persistent)
         if stamp.is_file() and stamp.read_text() == ver and _artifacts_present(items):
             continue
-        if pc['restore_tree'](cache_root, _driver_cache_category(group, persistent), ver, items) is not None:
+        is_private = False
+        if group == 'power':
+            power_ver, mipps_snapshot = _power_version_and_mipps(inputs)
+            if power_ver != ver:
+                raise RuntimeError('Power inputs changed before compilation')
+            is_private = mipps_snapshot.keyed
+        stamp.unlink(missing_ok=True)
+        if pc['restore_tree'](cache_root, _driver_cache_category(group, persistent), ver, items,
+                              private=is_private) is not None:
+            if group == 'power' and _power_mipps_identity(inputs) != mipps_snapshot:
+                raise RuntimeError('Power inputs changed during cache restore')
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(ver)
             continue
-        missing.append(group)
+        missing[group] = is_private
 
     if not missing:
         return
@@ -662,16 +763,24 @@ def ensure_driver_groups(output, inputs, versions, persistent=False):
         in_container(output, inputs, image, 'drivers.py', '--groups', ','.join(drivers_py_groups))
     for group in missing:
         spec = DRIVER_GROUP_BY_NAME[group]
-        if spec.custom_build is not None:
+        if group == 'power':
+            if _power_version_and_mipps(inputs) != (versions[group], mipps_snapshot):
+                raise RuntimeError('Power inputs changed before compilation')
+            spec.custom_build(output, inputs, image, mipps_snapshot=mipps_snapshot)
+            if _power_version_and_mipps(inputs) != (versions[group], mipps_snapshot):
+                raise RuntimeError('Power inputs changed during compilation')
+        elif spec.custom_build is not None:
             spec.custom_build(output, inputs, image)
 
-    for group in missing:
+    for group, is_private in missing.items():
         ver = versions[group]
+        if group == 'power' and _power_mipps_identity(inputs) != mipps_snapshot:
+            raise RuntimeError('Power inputs changed before cache publication')
         stamp = _driver_stamp(output, group, persistent)
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(ver)
         pc['store_tree'](cache_root, _driver_cache_category(group, persistent), ver,
-                         _driver_artifacts(output, group, persistent))
+                         _driver_artifacts(output, group, persistent), private=is_private)
 
 
 def collection_link_version(persistent, kernel_macho_sha, versions):
@@ -702,8 +811,15 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
     return state.hexdigest()
 
 
-def collection(output, inputs, persistent):
-    versions = driver_versions(inputs)
+def _collection_stamp(version, private):
+    return f'{version} {"keyed" if private else "keyless"}'
+
+
+def collection(output, inputs, persistent, *, reuse=False):
+    _validate_mipps_keys_isolation(output, inputs)
+    power_ver, mipps_identity = _power_version_and_mipps(inputs)
+    keyed = mipps_identity.keyed
+    versions = driver_versions(inputs, power_ver=power_ver)
     image = PIN['container']['image']
     mode = ['--persistent-data'] if persistent else []
     suffix = '-persistent' if persistent else ''
@@ -711,6 +827,11 @@ def collection(output, inputs, persistent):
     kernel_sha = digest(kernel)
     link_ver = collection_link_version(persistent, kernel_sha, versions)
     link_stamp = output / f'kernelcollection{suffix}.link-version'
+    stamp = _collection_stamp(link_ver, keyed)
+    if (reuse and (output / f'kernelcollection{suffix}.bin').is_file()
+            and link_stamp.is_file() and link_stamp.read_text() == stamp):
+        return link_ver, keyed
+
     pc = product_cache_tools()
     cache_root = pc['resolve'](inputs)
     coll_items = [
@@ -718,20 +839,34 @@ def collection(output, inputs, persistent):
         (f'kernelcollection{suffix}.natives.json', output / f'kernelcollection{suffix}.natives.json'),
         (f'collection{suffix}.log', output / f'collection{suffix}.log'),
     ]
-    if pc['restore_tree'](cache_root, 'collection', link_ver, coll_items,
-                          hardlink_items=(f'kernelcollection{suffix}.bin',), private=True) is not None:
-        link_stamp.write_text(link_ver)
-        return
-
-    ensure_driver_groups(output, inputs, versions, persistent)
-
-    ensure_collection_env(output, inputs)
-    in_container(output, inputs, image, 'collection.py', *mode)
-    if driver_versions(inputs) != versions or collection_link_version(persistent, kernel_sha, versions) != link_ver:
-        sys.exit('Driver inputs changed during compilation. Run the collection build again.')
-    pc['store_tree'](cache_root, 'collection', link_ver, coll_items,
-                     hardlink_items=(f'kernelcollection{suffix}.bin',), private=True)
-    link_stamp.write_text(link_ver)
+    link_stamp.unlink(missing_ok=True)
+    restored = pc['restore_tree'](cache_root, 'collection', link_ver, coll_items,
+                                  hardlink_items=(f'kernelcollection{suffix}.bin',), private=True)
+    if restored is not None:
+        if not isinstance(restored, dict) or restored.get('keyed') is not keyed:
+            raise RuntimeError('Cached kernel collection has inconsistent MiPPS metadata')
+    else:
+        ensure_driver_groups(output, inputs, versions, persistent)
+        ensure_collection_env(output, inputs)
+        try:
+            in_container(output, inputs, image, 'collection.py', *mode)
+        finally:
+            if keyed:
+                for _, path in coll_items:
+                    if path.is_file() and not path.is_symlink():
+                        path.chmod(0o600)
+        current_power, current_identity = _power_version_and_mipps(inputs)
+        if (driver_versions(inputs, power_ver=current_power) != versions
+                or collection_link_version(persistent, kernel_sha, versions) != link_ver):
+            sys.exit('Driver inputs changed during compilation. Run the collection build again.')
+        if current_identity != mipps_identity:
+            raise RuntimeError('MiPPS header changed while linking the kernel collection')
+        pc['store_tree'](cache_root, 'collection', link_ver, coll_items, metadata={'keyed': keyed},
+                         hardlink_items=(f'kernelcollection{suffix}.bin',), private=True)
+        if _power_mipps_identity(inputs) != mipps_identity:
+            raise RuntimeError('MiPPS header changed while caching the kernel collection')
+    link_stamp.write_text(stamp)
+    return link_ver, keyed
 
 
 def _xnu_patch_root():
@@ -1211,12 +1346,12 @@ def wifi_country(output):
     return seed_settings.localization(settings)[1].rsplit('_', 1)[-1]
 
 
-def _link_or_copy_ro(src, dst):
+def _link_or_copy_ro(src, dst, *, mode=0o444):
     """Copy an immutable batch file into dst via CoW reflink (never a shared hardlink), then mark read-only."""
     clone_file = product_cache_tools()['_clone_file']
     if not clone_file(Path(src), Path(dst)):
         shutil.copyfile(src, dst)
-    Path(dst).chmod(0o444)
+    Path(dst).chmod(mode)
 
 
 def _prune_boot_batches(boot_products, active_id, keep=3):
@@ -1279,8 +1414,13 @@ def _pin_boot_batch(payload, loader):
     )
 
 
-def publish_boot(stage, output, filename, esp, *, revision=None):
+def publish_boot(stage, output, filename, esp, *, revision=None, private=False):
     stage, output = Path(stage), Path(output)
+    payload_mode = 0o400 if private else 0o444
+    if private:
+        (stage / filename).chmod(payload_mode)
+        if esp:
+            (stage / 'BOOT.BIN').chmod(payload_mode)
     if not esp:
         (stage / filename).replace(output / filename)
         return output / filename
@@ -1333,19 +1473,22 @@ def publish_boot(stage, output, filename, esp, *, revision=None):
                 if (batch_payload.stat().st_size != payload_size or digest(batch_payload) != payload_sha
                         or batch_image.stat().st_size != image_size or digest(batch_image) != image_sha):
                     raise RuntimeError('Boot artifacts changed during publication')
-                batch_payload.chmod(0o444)
-                batch_image.chmod(0o444)
+                batch_payload.chmod(payload_mode)
+                batch_image.chmod(payload_mode)
                 batch_manifest = batch_stage / 'manifest.json'
                 batch_manifest.write_text(json.dumps(manifest, sort_keys=True, indent=2) + '\n', encoding='utf-8')
                 batch_manifest.chmod(0o444)
                 batch_stage.rename(batch_dir)
+        elif private:
+            for name in manifest['files']:
+                (batch_dir / name).chmod(payload_mode)
 
         with tempfile.TemporaryDirectory(dir=output, prefix='.publish-') as tmp_pub:
             tmp_pub = Path(tmp_pub)
             tmp_payload = tmp_pub / 'BOOT.BIN'
             tmp_image = tmp_pub / filename
-            _link_or_copy_ro(batch_dir / 'BOOT.BIN', tmp_payload)
-            _link_or_copy_ro(batch_dir / filename, tmp_image)
+            _link_or_copy_ro(batch_dir / 'BOOT.BIN', tmp_payload, mode=payload_mode)
+            _link_or_copy_ro(batch_dir / filename, tmp_image, mode=payload_mode)
             payload = output / 'BOOT.BIN'
             backup = tmp_pub / 'previous-payload'
             try:
@@ -1394,7 +1537,7 @@ def merge_boot_args(args, extra):
 
 
 def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, development=False, root_image=None,
-              project=None, boot_args=()):
+              project=None, boot_args=(), *, collection_ver, private):
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
     (directory / f'{board_name()}-abl.dtb').write_bytes(linux_release(inputs, directory)['dtb'])
@@ -1517,20 +1660,30 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
     command += ['--boot-args', args]
     jobs = build_jobs()
     revision = runpy.run_path(str(REPO / 'tools/project_identity.py'))['revision']()
+    image = container_image(inputs, directory)
+    link_stamp = output / f'kernelcollection{suffix}.link-version'
+
+    def check_collection():
+        if not link_stamp.is_file() or link_stamp.read_text() != _collection_stamp(collection_ver, private):
+            raise RuntimeError('Kernel collection changed during boot packaging')
+
     with tempfile.TemporaryDirectory(dir=output, prefix='.pack-boot-') as folder:
         stage = Path(folder)
+        check_collection()
         _HOST_ENV['docker_run'](
-            container_image(inputs, directory),
+            image,
             command,
             jobs=jobs,
             mounts=['-v', f'{output}:/build:ro', '-v', f'{stage}:/boot-output', '-v', f'{REPO}:/project:ro', *mounts],
             workdir='/build',
             env=['HOME=/build', f'BOARD={os.environ.get("BOARD", "piano")}',
+                 f'PIANO_PRIVATE_BOOT={int(private)}',
                  'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', f'PROJECT_REVISION={revision}',
                  'PYTHONDONTWRITEBYTECODE=1'],
             runner=lambda cmd, check=True: run(*cmd),
         )
-        published = publish_boot(stage, output, filename, esp, revision=revision)
+        check_collection()
+        published = publish_boot(stage, output, filename, esp, revision=revision, private=private)
     print(published)
 
 
@@ -2071,6 +2224,10 @@ def main():
         parser.error('Build outside the source repository to keep Apple and stock files local')
     inputs = args.inputs.resolve()
     try:
+        _validate_mipps_keys_isolation(output, inputs)
+    except ValueError as error:
+        parser.error(str(error))
+    try:
         _dispatch(args, output, inputs, mode, data_size)
     finally:
         if not args.dry_run:
@@ -2175,15 +2332,11 @@ def _dispatch(args, output, inputs, mode, data_size):
         stage0(output, inputs)
         return
     if args.target == 'boot':
-        kernel = ensure_kernel(output, inputs)
-        name = 'kernelcollection-persistent.bin' if mode else 'kernelcollection.bin'
-        link_stamp = (output / name).with_suffix('.link-version')
-        expected_link = collection_link_version(args.persistent_data, digest(kernel), driver_versions(inputs))
-        if not (output / name).is_file() or not link_stamp.is_file() or link_stamp.read_text() != expected_link:
-            collection(output, inputs, args.persistent_data)
+        version, private = collection(output, inputs, args.persistent_data, reuse=True)
         firmware(output, inputs, args.esp)
-        pack_boot(output, inputs, args.data_seed, args.trust_cache, args.persistent_data, args.esp, args.reset_after, args.development, args.root_image,
-                  args.project_image, args.boot_arg)
+        pack_boot(output, inputs, args.data_seed, args.trust_cache, args.persistent_data, args.esp, args.reset_after,
+                  args.development, args.root_image, args.project_image, args.boot_arg, collection_ver=version,
+                  private=private)
         return
     if args.target == 'kernel':
         ensure_kernel(output, inputs, announce=True)
