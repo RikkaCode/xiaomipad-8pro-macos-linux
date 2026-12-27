@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Exercise HardwareDiag and hardware-diag reports without querying a service.
 #import "DiagCore.h"
 #include <assert.h>

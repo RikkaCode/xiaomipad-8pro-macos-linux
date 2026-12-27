@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.1 -->
 # Xiaomi Pad 8 Pro (`piano`) Fail-Closed Agent Install Runbook
 
 [中文](INSTALL-RUNBOOK.md)

@@ -10,7 +10,7 @@
 ![status](https://img.shields.io/badge/macOS%2027.3-Native%20Metal%20V2-brightgreen)
 ![build](https://img.shields.io/badge/build-Pure%20Linux%20%2B%20Docker-informational)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1138820925-12B7F5)](#community)
-[![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+[![license](https://img.shields.io/badge/license-MITNC--1.1-blue)](LICENSE)
 
 [Beginner Quickstart](docs/QUICKSTART.en.md) · [AI-Assisted Install](#ai-assisted-installation-agent-runbook) · [How to Start](docs/HOW-TO-START.en.md) · [Hardware Status](#hardware-support-status) · [Default Account & Tools](#default-account--built-in-tools) · [Upstream Credits](#upstream-projects--credits) · [Community](#community) · [License](#license--disclaimer) · [中文](README.md)
 
@@ -170,7 +170,9 @@ Join the Xiaomi Pad 8 Pro native macOS community group to share build tips, hard
 
 ## License & Disclaimer
 
-Original code is `BSD-2-Clause-Patent`, XNU patches are `APSL-2.0`, Linux-derived code is `GPL-2.0-only`, Mesa/Turnip patches are `MIT`, and project images are `CC-BY-4.0`. Each file's SPDX tag is authoritative; see [LICENSES/](LICENSES/) and [NOTICE](NOTICE).
+For every file, the `SPDX-License-Identifier` in its header or `.license` sidecar takes precedence. The [MIT + No Capture License (MITNC-1.1)](LICENSE) (Source-Available) covers original files by `counhopig` marked `LicenseRef-MITNC-1.1` and standalone original contributions by `counhopig` where no other explicit file license applies. “No Anthropic” is a historical shorthand. [Section 2](LICENSES/LicenseRef-MITNC-1.1.txt) defines excluded parties by their conduct.
+
+Upstream components retain their copyrights and terms, including OnePlus Pad 2 Pro (`BSD-2-Clause-Patent`), XNU patches (`APSL-2.0`), Linux-derived code (`GPL-2.0-only` or `GPL-2.0-or-later`), Mesa/Turnip patches (`MIT`) and photographs (`CC-BY-4.0`). For mixed files and vendor data, check the file’s SPDX identifier or sidecar, `ORIGIN.toml`, [LICENSES/](LICENSES/) and [NOTICE](NOTICE).
 
 <details>
 <summary>Disclaimer (click to expand)</summary>

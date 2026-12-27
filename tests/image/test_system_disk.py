@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
 """Unit tests for APFS checkpoint identity and commit readback helpers in image/system_disk.py."""
 import hashlib
 from pathlib import Path

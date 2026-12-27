@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Synthetic events only. No real key input, real hardware or diagnostic probes.
 #import "KeyboardTest.h"
 #include <assert.h>

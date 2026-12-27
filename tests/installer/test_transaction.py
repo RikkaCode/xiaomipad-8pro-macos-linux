@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
 """Pure host unit tests for tools/installer/transaction.py."""
 import json
 from pathlib import Path

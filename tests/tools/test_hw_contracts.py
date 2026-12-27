@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
 """Unit tests for shared PMK8550 SDAM2 and CVP hardware-contract validators."""
 import copy
 from pathlib import Path

@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.1 -->
 # 小米平板 8 Pro（`piano`）Fail-Closed Agent 安装运行手册
 
 [English](INSTALL-RUNBOOK.en.md)

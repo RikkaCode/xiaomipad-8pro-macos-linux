@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <fcntl.h>

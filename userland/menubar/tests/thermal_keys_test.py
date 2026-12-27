@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
 """Contract test: thermal IORegistry keys read by PianoStatus match Sm8750Thermal."""
 from pathlib import Path
 import re

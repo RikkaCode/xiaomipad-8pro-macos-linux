@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
 """Contract test: pianoPerformSwitch rolls back PianoBootMailbox if kAERestart fails."""
 from pathlib import Path
 import re

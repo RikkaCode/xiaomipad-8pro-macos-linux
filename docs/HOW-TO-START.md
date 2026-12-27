@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.1 -->
 # 小米平板 8 Pro（`piano`）原生 macOS 27.3 快速上手指南（How to Start）
 
 [English](HOW-TO-START.en.md)

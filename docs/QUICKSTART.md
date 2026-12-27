@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.1 -->
 # 小米平板 8 Pro（`piano`）新手 3 分钟快速入门
 
 [English](QUICKSTART.en.md)

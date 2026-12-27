@@ -10,7 +10,7 @@
 ![status](https://img.shields.io/badge/macOS%2027.3-Native%20Metal%20V2-brightgreen)
 ![build](https://img.shields.io/badge/build-Pure%20Linux%20%2B%20Docker-informational)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1138820925-12B7F5)](#交流群)
-[![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+[![license](https://img.shields.io/badge/license-MITNC--1.1-blue)](LICENSE)
 
 [新手快速入门](docs/QUICKSTART.md) · [AI Agent 辅助安装](#使用-ai-agentdeepseek--codex--claude-code-等辅助安装) · [快速上手（How to Start）](docs/HOW-TO-START.md) · [硬件支持状态](#硬件支持状态) · [默认账户与内置工具](#默认账户与内置工具) · [上游致谢](#上游项目与致谢) · [交流群](#交流群) · [许可与免责声明](#许可与免责声明) · [English](README.en.md)
 
@@ -170,7 +170,9 @@ python3 -m unittest tests.boot.test_memory_map tests.boot.test_dynamic_memory \
 
 ## 许可与免责声明
 
-原创代码采用 `BSD-2-Clause-Patent`，XNU 补丁采用 `APSL-2.0`，取自 Linux 的代码采用 `GPL-2.0-only`，Mesa/Turnip 补丁采用 `MIT`，项目图片采用 `CC-BY-4.0`。以各文件 SPDX 标识为准，全文见 [LICENSES/](LICENSES/)，第三方归属见 [NOTICE](NOTICE)。
+每个文件均以文件头或配套 `.license` 文件中的 `SPDX-License-Identifier` 为准。[MIT + No Capture License (MITNC-1.1)](LICENSE)（源码可用，Source-Available）适用于 `counhopig` 创作且标有 `LicenseRef-MITNC-1.1` 的文件，以及该作者未受其他明确文件许可约束的独立原创贡献。“No Anthropic” 是历史简称。[第 2 条](LICENSES/LicenseRef-MITNC-1.1.txt) 按行为界定被排除的主体。
+
+上游组件保留原版权和许可，包括 OnePlus Pad 2 Pro（`BSD-2-Clause-Patent`）、XNU 补丁（`APSL-2.0`）、Linux 衍生代码（`GPL-2.0-only` 或 `GPL-2.0-or-later`）、Mesa/Turnip 补丁（`MIT`）和照片（`CC-BY-4.0`）。混合来源文件和厂商数据的适用条款见各文件的 SPDX 标识或配套许可文件、`ORIGIN.toml`、[LICENSES/](LICENSES/) 和 [NOTICE](NOTICE)。
 
 <details>
 <summary>免责声明（点击展开）</summary>

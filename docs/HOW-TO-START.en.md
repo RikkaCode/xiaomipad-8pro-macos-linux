@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.1 -->
 # Xiaomi Pad 8 Pro (`piano`) Native macOS 27.3 — How to Start
 
 [中文](HOW-TO-START.md)

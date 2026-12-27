@@ -9,7 +9,8 @@ This project is not affiliated with Apple, Xiaomi, Qualcomm or OnePlus.
 It contains and distributes no Apple files.
 
 Licences
-  Original code                    BSD-2-Clause-Patent
+  Original work by counhopig       LicenseRef-MITNC-1.1 within the scope below
+  yzddmr6/onepluspad-2pro-macos    BSD-2-Clause-Patent unless marked otherwise
   kernel/patches (XNU-derived)     APSL-2.0
   IONetworkingFamily headers       APSL-1.1
   Selected Linux and driver code   GPL-2.0-only or GPL-2.0-or-later per file
@@ -17,6 +18,19 @@ Licences
   Boot picker bitmap font subset   OFL-1.1
   Shared SecParti.cfg              LicenseRef-OnePlus-C34-Stock
   docs/images (photographs)        CC-BY-4.0
+
+The MIT + No Capture License (MITNC-1.1, source-available) covers counhopig's
+original files marked LicenseRef-MITNC-1.1 and standalone original contributions
+by counhopig where no other explicit file licence applies. Section 2 defines
+exclusions by conduct ("No Anthropic" is a historical label).
+Each file's SPDX-License-Identifier header or .license sidecar takes precedence.
+
+Tests are licensed separately. Like FP32Probe.h, the implementation in
+tools/build-support/release_manifest.py retains BSD-2-Clause-Patent even
+though its test uses MITNC-1.1. The BSD-2-Clause-Patent script
+tools/piano-doctor.py takes its fallback dependency list from
+yzddmr6/onepluspad-2pro-macos (50d5355), tools/build-support/preflight.py.
+
 The SPDX identifier in each file is authoritative. LICENSES/ holds the text
 of every identifier used in this repository. LicenseRef-OnePlus-C34-Stock
 records provenance only and grants no rights.
@@ -846,7 +860,7 @@ Xiaomi Pad 8 Pro (piano) port provenance
   drivers/board/piano/{audio,backlight,input,ir,keyboard,pen-charger,touch}/ and
   board-parameterized drivers/soc/* draw on the following projects.
     - yzddmr6/onepluspad-2pro-macos (v0.11.0, BSD-2-Clause-Patent / per-file SPDX)
-    - lenzhang/UniXNU-xiaomipad8pro (v0.2.2, BSD-2-Clause-Patent / per-file SPDX)
+    - lenzhang/UniXNU-xiaomipad8pro (v0.2.2, GPL-2.0-or-later with per-file exceptions)
     - yzddmr6/linux-sm8750 (sm8750-xiaomi-piano.dts, GPL-2.0-only)
 
   No proprietary Xiaomi stock firmware binaries (NT36532E touch firmware,

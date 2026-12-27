@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #include "FP32Probe.h"
 #include <assert.h>
 #include <stdlib.h>
