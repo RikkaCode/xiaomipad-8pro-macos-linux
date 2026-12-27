@@ -193,14 +193,42 @@ int main() {
         assert(since == (fault ? 0 : s.now - 6));
         assert(!s.c.valid && !s.c.pdos && !s.c.mv && !s.c.ma && !s.c.pdo_origin);
         if (fault) assert(!raw);
-        else assert(raw && raw[0][0] == 3300 && raw[1][0] == 5000 && raw[2][0] == 9000 && !raw[6][0]);
+        else assert(s.trace("grouped-list") && raw && raw[0][0] == 3300 && raw[1][0] == 5000 && raw[2][0] == 9000 && !raw[6][0]);
+    }
+    // A vendor PPS row is legal in the OS4 group only. Malformed rows
+    // never acquire the diagnostic label or a strict contract.
+    for (int variant = 0; variant < 11; ++variant) {
+        Sink s;
+        uint32_t v[] = {3300,11000,6350, 5000,5000,3000, 9000,9000,3000, 0,0,0};
+        switch (variant) {
+            case 1: v[2] = 0; break;
+            case 2: v[3] = v[4] = 6000; break; // Missing 5 V.
+            case 3: v[6] = 3300; break; // PPS after fixed.
+            case 4: v[0] = 12000; break; // Reversed range.
+            case 5: v[2] = 6400; break;
+            case 6: v[8] = 6000; break; // Vendor current in a fixed row.
+            case 7: v[6] = v[7] = 0; break;
+            case 8: v[6] = v[7] = 5000; v[8] = 2000; break; // Conflicting 5 V ratings.
+            case 9: v[9] = v[10] = 5000; v[11] = 3000; break; // Non-adjacent duplicate.
+            case 10: v[9] = v[10] = 9000; v[11] = 1500; break;
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            s.read();
+            assert(s.next());
+            memset(s.reply+24, 0, sizeof(s.reply)-24);
+            for (unsigned i = 0; i < 12; ++i) pbat_put32(s.reply+24+4*i, v[i]);
+            s.in.receive(s.reply, sizeof s.reply, ++s.now);
+        }
+        assert(!s.next() && !s.c.stage_pdos && s.c.stage_unmapped);
+        s.complete(); s.complete();
+        assert(!s.c.valid && !s.c.pdos && s.in.source.unmapped(s.c, s.now));
+        assert(s.trace(variant ? "invalid-list" : "grouped-list"));
     }
     Sink malformed;
     malformed.read(); malformed.read(104,6000); malformed.read(); malformed.read(104,6000);
     assert(!malformed.next());
     malformed.complete(); malformed.complete();
-    // OS4 grouped tuples with vendor PPS current (>5 A) stay available as unmapped offers
-    // for McaPolicy/McaPump row-level validation, while strict standard PD decode still rejects them.
+    // Fixed-first with a vendor PPS current (>5 A) is neither grouped nor standard PD.
     assert(malformed.in.source.unmapped(malformed.c,malformed.now) && !malformed.c.valid && !malformed.c.pdos);
     assert(malformed.trace("invalid-list") && malformed.trace("3300/11000/6000"));
     malformed.in.source.begin(malformed.c,malformed.now,4,true);

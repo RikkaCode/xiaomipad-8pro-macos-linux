@@ -83,6 +83,28 @@ class McaSource {
     unsigned reads = 0;
     bool haveState = false, haveList = false;
 
+    // Diagnostic only. OS4 groups PPS ranges (including vendor currents
+    // up to 127 * 50 mA) before fixed supplies, losing RDO positions.
+    bool isGroupedOfferList(unsigned n) const {
+        bool pps = false, fixed = false, has5v = false;
+        for (unsigned i = 0; i < n; ++i) {
+            const auto &row = offers[i];
+            const uint32_t lo = row[0], hi = row[1], ma = row[2];
+            if (lo == hi) {
+                if (!pps || !piano_contract_firmware_pdo_word(lo, hi, ma) || ma % 10) return false;
+                for (unsigned j = 0; j < i; ++j)
+                    if (offers[j][0] == lo && offers[j][1] == lo) return false;
+                fixed = true;
+                if (lo == 5000) has5v = true;
+            } else {
+                if (fixed || lo < 3300 || lo > hi || hi > 21000 || lo % 100 || hi % 100 ||
+                    ma < 500 || ma > 6350 || ma % 50) return false;
+                pps = true;
+            }
+        }
+        return has5v;
+    }
+
     uint32_t property() const { return step == FirstList || step == SecondList ? kPdos : kPdState; }
     void abort(Sm8750ChargeContract &c, bool transient) {
         const bool canRetry = transient && !retryUsed && !c.connector_event && !c.quarantined &&
@@ -196,7 +218,8 @@ public:
             c.stage_pdos = (uint8_t)piano_contract_firmware_pdos(offers, n, c.stage_pdo);
             Sm8750ContractDecoded selected;
             if (!sm8750_contract_decode(c.stage_pdo, c.stage_pdos, c.stage_rdo, &selected)) {
-                result = !n ? "empty" : !c.stage_pdos ? "invalid-list" : "rdo-mismatch";
+                result = !n ? "empty" : c.stage_pdos ? "rdo-mismatch" :
+                         isGroupedOfferList(n) ? "grouped-list" : "invalid-list";
                 revoke(c);
                 // Two equal lists and two SNK_Ready reads. Keep non-empty OS4 grouped tuples
                 // so McaPolicy can inspect validated 5 V / 9 V fixed rows even alongside vendor PPS rows.

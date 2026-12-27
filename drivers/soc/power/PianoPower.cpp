@@ -70,7 +70,7 @@ struct Runtime {
     uint32_t events, controls, permitEpoch, permitPd, unsentRaise;
     bool joined, running, supervised, pumpBusy;
     bool sleepHandover, sleepAllowCharge, wakeReset;
-    uint32_t sleepIclMa, sleepFccMa;
+    uint32_t sleepIclMa, sleepFccMa, sleepEvent;
     uint64_t resumeAt;
 #endif
 };
@@ -82,14 +82,14 @@ static bool cpBootOn;
 static McaPump mcaPump;
 static McaReadings lastMcaReadings;
 static bool hasLastMcaReadings;
-static uint32_t lastMcaReadingsGeneration;
+static uint32_t lastMcaReadingsGeneration, lastMcaReadingsEvent;
 static uint64_t lastMcaReadingsAt;
 static McaProtection lastHealth;
 static bool hasLastHealth;
 static uint64_t lastHealthAt;
 static void clearLastMcaReadings() {
     hasLastMcaReadings = false;
-    lastMcaReadingsGeneration = 0;
+    lastMcaReadingsGeneration = lastMcaReadingsEvent = 0;
     lastMcaReadingsAt = 0;
 }
 #endif
@@ -409,6 +409,7 @@ static McaControl control;
 static uint32_t reviewedEvent, seenControls, floorEvent;
 static uint64_t raiseUntil, floorUntil;
 static bool controlChanged;
+static bool receiveControlLocked(const uint8_t *p, unsigned n, uint64_t now);
 static bool active() { return mode == McaMode::Active; }
 static McaDecision decision{};
 static uint32_t reviewedGeneration, reviewedDrops;
@@ -780,7 +781,7 @@ static void dispatch(const Frame &f, uint64_t now) {
         }
         if (active() && control.busy()) {
             IOLockLock(runtime.lock);
-            const bool consumed = control.receive(f.bytes,f.size,now,floorEvent == runtime.events);
+            const bool consumed = receiveControlLocked(f.bytes,f.size,now);
             // Stop may precede the first I2C tick. A reply received after
             // withdrawal cannot schedule a new voltage observation.
             if (consumed && runtime.ticket.pump && (!runtime.running || !runtime.joined ||
@@ -1167,6 +1168,7 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
         lastMcaReadings = m;
         hasLastMcaReadings = true;
         lastMcaReadingsGeneration = sample.generation;
+        lastMcaReadingsEvent = reviewedEvent;
         lastMcaReadingsAt = now;
     } else {
         clearLastMcaReadings();
@@ -1346,7 +1348,7 @@ static bool pollDirectGauges(uint64_t now) {
         // Preserve an OTG indication before considering any 5 V handback.
         inspectGuardLocked(pendingGuard, runtime.count);
         runtime.pumpBusy = mcaPump.switching() || mcaPump.ownsVolt();
-        const bool pendingSleep = runtime.sleepHandover && !control.sleepHandedOver() && !control.sleepFaulted();
+        const bool pendingSleep = runtime.sleepHandover;
         runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
                              control.isSleepHandover() || pendingSleep;
         if (!runtime.supervised) IOLockWakeup(runtime.lock, &runtime.supervised, false);

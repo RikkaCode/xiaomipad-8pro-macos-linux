@@ -35,6 +35,17 @@ struct McaReadings {
     uint32_t lpdControl = 0, lpdUart = 0;
     bool hasLpdControl = false, hasLpdUart = false;
 };
+// 0x2007 encodes 2 * mV - 3600 (ChargePolicy.h). The 30 mV restart
+// margin applies to reduced thermal floats only. During normal CV allow
+// 20 mV of sampling tolerance below the absolute cell ceiling.
+inline bool packFloatSafe(const McaReadings &m, int voltageMv, bool &thermal) {
+    if (!m.fv || m.fv > 5360) return false;
+    const int fvMv = int(m.fv + 3600) / 2;
+    if (voltageMv > fvMv + 20 || voltageMv >= 4520) return false;
+    if (m.fv <= 4520 && voltageMv > fvMv - 30) thermal = true;
+    return true;
+}
+
 struct McaProtection {
     bq27z561::GaugeReading pack[2];
     bool alertsClear[2], connectorCool[2], pumpOff;
@@ -108,6 +119,8 @@ struct McaDecision {
     // An accepted buck write can wait behind a scalar read. A new decision gets no old vote.
     bool buckOffered = false;
     const char *bypassReason = nullptr;
+    bool floorMismatch = false;
+    bool thermalBypass() const { return bypassReason && !__builtin_strcmp(bypassReason, "thermal"); }
     bool askHv() const { return askHvKind != HvKind::None; }
     bool mustWithdraw(bool transition, bool interrupted) const {
         if (interrupted || fault) return true;
@@ -455,10 +468,10 @@ public:
         // treat transient disable/inhibit states (0, 6..8) or firmware enable=0 as recoverable wait.
         const bool chargerPaused = !bypassTolerant && (m.enable != 1 || m.status < 1 || m.status > 5);
         if (!h.pumpOff) return McaDecision::inhibit("pump");
-        bool anyFc = false;
+        bool anyFc = false, thermalFloat = false;
         for (unsigned i = 0; i != 2; ++i) {
             const auto &p = h.pack[i];
-            if (!m.fv || m.fv > 5360 || p.voltageMv > int((m.fv > 5200 ? 5200 : m.fv)+3600)/2-30)
+            if (!packFloatSafe(m, p.voltageMv, thermalFloat))
                 return McaDecision::inhibit("pack");
             if (!h.alertsClear[i] || (p.status & ((1u<<14)|bq27z561::kStatusFd))) return McaDecision::inhibit("alarm");
             if (p.status & bq27z561::kStatusFc) anyFc = true;
@@ -466,7 +479,11 @@ public:
         }
         if (!validExpected(expected)) return McaDecision::inhibit("limit");
         // OS4 AICL status ramps gradually when AiclEnabled=0; verify the 0x2008 ICL readback.
-        if (m.icl != expected || m.aiclOn > 1) return McaDecision::inhibit("limit");
+        if (m.icl != expected || m.aiclOn > 1) {
+            auto d = McaDecision::inhibit("limit");
+            d.floorMismatch = expected == 100 && m.aiclOn <= 1;
+            return d;
+        }
         if (!busInRange(m,expected,cap,hvActive,hvSettling,bypassTolerant,targetMv)) return McaDecision::inhibit("bus");
         // Emergency thermal ceiling (>= 52 C or <= 0 C): withdraw external ICL to 100 mA and restore 0x2003=1.
         bool tempEmergency = m.tbat <= 0 || m.tbat >= 52;
@@ -486,8 +503,9 @@ public:
             thermalHold = true;
             return {"temperature"};
         }
+        if (thermalFloat && (bypassFailed || hvSettling)) return {"temperature"};
         if (chargerPaused) return {"charger"};
-        if (tempOutOfRange) thermalHold = true;
+        if (tempOutOfRange || thermalFloat) thermalHold = true;
         else if (thermalHold && tempRecovered) thermalHold = false;
         if (stop) return {"stop"};
         if (hvSettling && (!c.linked || !c.connected || !c.sink || m.otg)) return {"source"};
@@ -553,11 +571,13 @@ public:
             d.ppsWord = ppsW;
             d.pps9Ma = pps9Ma;
             d.hvActive = hvActive;
-            d.fcc = desiredFcc;
+            d.fcc = thermalHold ? 0 : desiredFcc;
             d.wantBypass = wantBypass;
             d.bypassReason = bypassWhy;
             return d;
         };
+        // Only a later review with an acknowledged bypass can grant VSYS headroom.
+        if (thermalHold && !bypassOwned) return eligible("thermal");
         primed = true;
         if (consecutive && seq == c.seq) return eligible("duplicate");
         seq = c.seq; generation = c.generation; limit = expected; last = now;

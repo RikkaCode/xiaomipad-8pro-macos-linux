@@ -82,6 +82,58 @@ static void stages() {
     assert(!strcmp(t.ctl.pumpStartBlock(false), "inhibited"));
     assert(!t.ctl.offer({"step",500,500,true}));
 }
+static void floorSync() {
+    for (unsigned ma : {0, 500, 1500, 3000}) {
+        Supply s;
+        assert(s.ctl.syncFloor(s.now) && s.ctl.syncingFloor() && s.ctl.recovering());
+        assert(!s.ctl.syncFloor(s.now) && !s.ctl.offer({"step", 3000, 500, true}));
+        assert(s.issue(0) && s.reply(ma));
+        assert(!s.ctl.dirty() && s.ctl.expected() == 100 && s.issue(100) && s.reply());
+        assert(s.ctl.syncingFloor() && !s.ctl.writing() && s.issue(0) && s.reply(100));
+        assert(!s.ctl.syncingFloor() && !s.ctl.busy() && !s.ctl.dirty() && !s.ctl.blocked());
+        assert(s.writes == 1 && s.ctl.expected() == 100);
+        s.follow(500);
+        assert(!s.ctl.syncFloor(s.now + 3000)); // Ordinary owned votes still require withdraw.
+    }
+    for (int failure = 0; failure < 5; ++failure) {
+        Supply s;
+        assert(s.ctl.syncFloor(s.now) && s.issue(0));
+        if (failure == 0) assert(s.reply(500, 0, 0, 0, false)); // Changed event invalidates inspection.
+        else {
+            assert(s.reply(500) && s.issue(100, failure != 1));
+            if (failure == 2) assert(s.reply(0, 1)); // Firmware refused.
+            if (failure == 3) assert(s.reply() && s.issue(0) && s.reply(500)); // ACK without effect.
+            if (failure == 4) { s.now += 3000; s.ctl.expire(s.now, true); }
+        }
+        assert(!s.ctl.busy() && !s.ctl.dirty() && !s.ctl.blocked() && !s.ctl.due(s.now + 5000));
+        assert(!s.ctl.syncFloor(s.now + 1999));
+        s.now += 2000;
+        assert(s.ctl.syncFloor(s.now) && s.issue(0) && s.reply(100));
+        assert(!s.ctl.busy() && s.writes == (failure ? 1u : 0u));
+    }
+    Supply s;
+    assert(!s.ctl.syncFloor(s.now, true)); // Pump admission/board hold without an active operation.
+    assert(s.ctl.startPumpOp(kPropVbus, 0, false) && !s.ctl.syncFloor(s.now));
+    Supply d;
+    assert(d.ctl.syncFloor(d.now) && d.issue(0) && d.reply(0) && d.issue(100));
+    d.ctl.noteDetach();
+    assert(!d.ctl.busy() && !d.ctl.syncingFloor() && !d.reply());
+    assert(d.ctl.syncFloor(d.now) && d.issue(0));
+    d.ctl.resetAttach();
+    assert(!d.ctl.busy() && !d.reply(500));
+    assert(d.ctl.syncFloor(d.now) && d.issue(0));
+    d.ctl.withdraw(d.now, false, true);
+    assert(d.ctl.blocked() && !d.ctl.busy() && !d.ctl.syncFloor(d.now + 3000));
+    Supply sleep;
+    assert(sleep.ctl.syncFloor(sleep.now) && sleep.issue(0));
+    sleep.ctl.beginSleepHandover({true, false, 1500, 1500, "sleep-pd-5v"}, sleep.now);
+    assert(sleep.ctl.syncingFloor() && !sleep.reply(500) && !sleep.ctl.isSleepHandover());
+    assert(sleep.ctl.sleepPlan().faultWithdraw && !sleep.ctl.finishSleepRollback());
+    assert(sleep.issue(0) && sleep.reply(500) && sleep.issue(100) && sleep.reply());
+    assert(sleep.issue(0) && sleep.reply(100) && sleep.ctl.finishSleepRollback());
+    assert(!sleep.ctl.syncingFloor() && !sleep.ctl.dirty() && !sleep.ctl.busy());
+}
+
 static void rollback() {
     for (unsigned fault=0; fault<6; ++fault) {
         Supply s;
@@ -394,6 +446,18 @@ static void bypass() {
         });
         assert(sent);
     };
+    Supply thermal;
+    McaDecision hold{"step", 1500, 500, true};
+    hold.wantBypass = true;
+    hold.bypassReason = "thermal";
+    assert(thermal.ctl.canToggleBypass(hold) && thermal.ctl.offer(hold));
+    sendProp(thermal, kPropChgEnable, 0);
+    assert(thermal.reply() && thermal.ctl.isBypassOwned() && thermal.ctl.expected() == 100);
+    Supply nack;
+    assert(nack.ctl.offer(hold));
+    sendProp(nack, kPropChgEnable, 0);
+    assert(nack.reply(0, 1) && nack.ctl.isBypassFailed());
+    assert(!nack.ctl.offer(hold) && !nack.ctl.dirty() && !nack.ctl.busy());
     // Enter bypass at 500 mA, verify state, then withdraw (sleep/shutdown) must restore 0x2003=1.
     Supply s;
     s.follow(500);
@@ -524,7 +588,30 @@ static void bypass() {
     assert(rej.ctl.offer(d));
     sendProp(rej, kPropChgEnable, 0);
     assert(rej.reply(0, 1)); // rejected
-    assert(rej.ctl.isBypassFailed() && !rej.ctl.isBypassOwned() && !rej.ctl.busy() && rej.ctl.expected() == 500);
+    assert(rej.ctl.isBypassFailed() && !rej.ctl.isBypassOwned() && rej.ctl.recovering());
+    rej.restore(500);
+    assert(!rej.ctl.dirty() && !rej.ctl.blocked() && rej.ctl.expected() == 100);
+    // A 9 V PPS session must give up ICL, FCC and HV even during transition grace.
+    Supply pps;
+    pps.follow(500);
+    assert(pps.ctl.offer(hvd));
+    sendProp(pps, kPropPps, hvd.ppsWord);
+    assert(pps.reply());
+    pps.ctl.confirmHv(pps.now);
+    McaDecision prior{"sample", 2500, 0, true};
+    prior.fcc = 1500;
+    assert(pps.ctl.offer(prior));
+    sendProp(pps, kPropFcc, 1500);
+    assert(pps.reply());
+    hold.fcc = 4000;
+    assert(pps.ctl.offer(hold));
+    sendProp(pps, kPropChgEnable, 0);
+    assert(pps.reply(0, 1) && pps.ctl.recovering() && !pps.ctl.offer(hold));
+    pps.restore(500);
+    sendProp(pps, kPropFcc, 500);
+    assert(pps.reply());
+    sendProp(pps, kPropPdFixed, 5000);
+    assert(pps.reply() && !pps.ctl.dirty() && !pps.ctl.offer(hold));
 }
 static void boardConfig() {
     // Stock OS4 board config (0x201c=1, 0x201a=OTG_CFG, 0x201b=0x708) runs per ADSP
@@ -1216,6 +1303,7 @@ static void sleepHandoverPolicy() {
         m.enable = 1;
         m.status = 1;
         m.tbat = tbat;
+        m.fv = 5200;
         return m;
     };
     auto mkHealth = [](int32_t tdc = 300, uint16_t st = 0) {
@@ -1253,6 +1341,16 @@ static void sleepHandoverPolicy() {
     auto h = mkHealth();
     auto t = computeSleepHandover(pdC, &pdM, &h, 3000u, true, false, false, false, false, false, false, false, false);
     assert(t.allowCharge && !t.faultWithdraw && t.iclMa == 3000u && t.fccMa == 3000u);
+    // A fresh sleep snapshot can precede the next active policy review.
+    auto reduced = pdM;
+    reduced.fv = 4520;
+    auto high = h;
+    high.pack[1].voltageMv = 4031;
+    t = computeSleepHandover(pdC, &reduced, &high, 3000u, true, false, false, false, false, false, false, false, false);
+    assert(!t.allowCharge && !t.faultWithdraw && !strcmp(t.reason, "sleep-thermal-bypass"));
+    high.pack[1].voltageMv = 4081;
+    t = computeSleepHandover(pdC, &reduced, &high, 3000u, true, false, false, false, false, false, false, false, false);
+    assert(!t.allowCharge && t.faultWithdraw);
     // Unmapped OS4 PD list extraction.
     Sm8750ChargeContract unm = mkContract(true);
     unm.unmapped = 1;
@@ -1342,7 +1440,7 @@ static void sleepHandoverPolicy() {
         assert(s.ctl.dirty() && s.ctl.recovering() && s.ctl.targetProp() == kPropIcl && s.ctl.target() == 100u);
     }
 
-    // 5. CHLS 80% sleep handover from 9 V Fixed: LowerHv -> SleepFcc(500) -> SleepIcl(1500) -> SleepChg(0).
+    // 5. CHLS 80% sleep handover from 9 V Fixed: LowerHv -> SleepFcc(500) -> SleepChg(0) -> SleepIcl(1500).
     {
         Supply s;
         uint32_t prop = 0, val = 0;
@@ -1355,13 +1453,149 @@ static void sleepHandoverPolicy() {
         s.ctl.beginSleepHandover(bypass, s.now, false);
         sendOp(s, prop, val); assert(prop == kPropPdFixed && val == 5000u); s.reply(5000u);
         sendOp(s, prop, val); assert(prop == kPropFcc && val == 500u); s.reply(500u);
-        sendOp(s, prop, val); assert(prop == kPropIcl && val == 1500u); s.reply(1500u);
         sendOp(s, prop, val); assert(prop == kPropChgEnable && val == 0u); s.reply(0u);
+        assert(s.ctl.dirty() && s.ctl.isBypassOwned());
+        sendOp(s, prop, val); assert(prop == kPropIcl && val == 1500u); s.reply(1500u);
         assert(s.ctl.sleepHandedOver() && !s.ctl.dirty());
         s.ctl.noteWake(false);
         assert(s.ctl.isBypassOwned() && s.ctl.dirty());
     }
 
+    // A refused bypass from idle must never leave ICL above the floor.
+    const McaSleepTarget hold{false, false, 1500, 500, "sleep-thermal-bypass"};
+    for (bool rejectChg : {true, false}) {
+        Supply s;
+        uint32_t prop, val;
+        s.ctl.beginSleepHandover(hold, s.now);
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 500 && s.reply());
+        sendOp(s, prop, val); assert(prop == kPropChgEnable && !val && s.reply(0, rejectChg));
+        if (!rejectChg) {
+            assert(s.ctl.dirty() && s.ctl.isBypassOwned());
+            sendOp(s, prop, val); assert(prop == kPropIcl && val == 1500 && s.reply(0, 1));
+            assert(s.ctl.dirty() && s.ctl.recovering());
+            sendOp(s, prop, val); assert(prop == kPropChgEnable && val == 1 && s.reply());
+        }
+        assert(s.ctl.sleepFaulted() && !s.ctl.busy() && !s.ctl.dirty() && s.ctl.expected() == 100);
+        if (rejectChg) s.ctl.noteDetach();
+        else s.ctl.resetAttach();
+        assert(!s.ctl.sleepFaulted() && s.ctl.syncFloor(s.now));
+    }
+    // Acknowledged FCC and a possibly delivered ICL need rollback on abort.
+    for (bool possible : {false, true}) {
+        Supply s;
+        uint32_t prop, val;
+        s.ctl.beginSleepHandover({true, false, 3000, 3000, "sleep-pd-5v"}, s.now);
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 3000 && s.reply());
+        assert(s.ctl.dirty() && s.ctl.fccCurrent() == 3000);
+        sendOp(s, prop, val); assert(prop == kPropIcl && val == 3000);
+        s.ctl.abortSleepHandover(s.now, possible, false);
+        if (possible) s.restore(3000);
+        assert(s.ctl.dirty() && s.ctl.recovering());
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 500 && s.reply());
+        assert(s.ctl.sleepFaulted() && !s.ctl.dirty() && !s.ctl.busy() && s.ctl.expected() == 100);
+    }
+    // The awake Raise can be ACKed during sleep without Verify. On a
+    // SleepIcl timeout any of the three host votes may still be on the wire.
+    struct Votes { unsigned verified, pending, actual; };
+    for (auto votes : {Votes{100, 500, 500}, Votes{100, 500, 3000},
+                       Votes{1000, 1200, 1000}, Votes{1000, 1200, 1500}}) {
+        Supply s;
+        uint32_t prop, val;
+        if (votes.verified > 100) s.follow(votes.verified);
+        s.start(votes.pending);
+        s.ctl.beginSleepHandover({true, false, 3000, 3000, "sleep-pd-5v"}, s.now);
+        assert(s.reply());
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 3000 && s.reply());
+        assert(s.issue(3000));
+        s.now += 3000;
+        s.ctl.expire(s.now, true);
+        assert(s.ctl.sleepFaulted() && s.ctl.dirty() && s.issue(0) && s.reply(votes.actual));
+        if (votes.actual == 1500) {
+            // An unrelated firmware vote is still outside our ownership.
+            assert(!s.ctl.due(s.now) && s.ctl.due(s.now + 2000));
+            s.now += 2000;
+            assert(s.issue(0) && s.reply(votes.pending));
+        }
+        assert(s.ctl.due(s.now) && s.ctl.writing() && s.ctl.target() == 100);
+        assert(s.issue(100) && s.reply() && s.issue(0) && s.reply(100));
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 500 && s.reply());
+        assert(!s.ctl.dirty() && !s.ctl.busy() && s.ctl.expected() == 100);
+    }
+    // Only a ticket that passed the transport check can still produce an
+    // ACK. Preserve its obligation through fault withdrawal and late reply.
+    for (bool possible : {false, true}) {
+        Supply s;
+        s.start(500);
+        s.ctl.beginSleepHandover({false, true, 100, 500, "sleep-fault"}, s.now, false, possible);
+        assert(s.ctl.unanswered() == possible && s.ctl.dirty() == possible);
+        if (possible) {
+            assert(!s.ctl.finishSleepRollback() && s.reply());
+            s.restore(500);
+        }
+        assert(!s.ctl.unanswered() && s.ctl.finishSleepRollback() && !s.ctl.sleepFaulted());
+    }
+    // Wake can land before SleepFcc, between FCC and SleepChg, or just
+    // before SleepIcl. Roll back only the writes that actually completed.
+    for (unsigned completed : {0u, 1u, 2u}) {
+        Supply s;
+        uint32_t prop, val;
+        s.ctl.beginSleepHandover({false, false, 1500, 500, "sleep-thermal-bypass"}, s.now);
+        if (completed >= 1) { sendOp(s, prop, val); assert(prop == kPropFcc && val == 500 && s.reply()); }
+        if (completed == 2) { sendOp(s, prop, val); assert(prop == kPropChgEnable && !val && s.reply()); }
+        assert(!s.ctl.waiting() && s.ctl.due(s.now));
+        s.ctl.noteWake();
+        if (completed == 2) {
+            sendOp(s, prop, val); assert(prop == kPropChgEnable && val == 1 && s.reply());
+        }
+        assert(!s.ctl.busy() && !s.ctl.dirty() && !s.ctl.sleepFaulted());
+    }
+    {
+        Supply s;
+        uint32_t prop, val;
+        s.ctl.beginSleepHandover({true, false, 2000, 2000, "sleep-dcp-5v"}, s.now);
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 2000 && s.reply());
+        assert(!s.ctl.waiting() && s.ctl.targetProp() == kPropIcl);
+        s.ctl.noteWake();
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 500 && s.reply());
+        assert(!s.ctl.busy() && !s.ctl.dirty() && s.ctl.expected() == 100);
+    }
+    // Even a valid replacement must not take over a retired sleep write
+    // or the recovery it started. Keep the original request ID and vote.
+    for (bool pending : {false, true}) {
+        Supply s;
+        uint32_t prop, val;
+        s.ctl.beginSleepHandover({true, false, 3000, 3000, "sleep-pd-5v"}, s.now);
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 3000 && s.reply());
+        assert(s.issue(3000));
+        s.ctl.noteWake();
+        if (!pending) assert(s.reply() && s.issue(0));
+        s.ctl.beginSleepHandover(hold, s.now, false, pending);
+        assert(s.ctl.sleepFaulted() && !s.ctl.isSleepHandover() && s.ctl.request() == s.id);
+        if (pending) assert(s.reply() && s.ctl.expected() == 3000 && s.issue(0));
+        assert(s.reply(3000) && s.issue(100) && s.reply() && s.issue(0) && s.reply(100));
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 500 && s.reply());
+        assert(s.ctl.finishSleepRollback() && !s.ctl.dirty() && !s.ctl.busy());
+    }
+    // Buck sleep can time out at 2500 ms, before the 3000 ms wire timeout.
+    // After wake the pending write still needs rollback, but no sleep latch.
+    for (bool detach : {false, true}) {
+        Supply s;
+        uint32_t prop, val;
+        s.ctl.beginSleepHandover({true, false, 2000, 2000, "sleep-dcp-5v"}, s.now);
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 2000 && s.reply());
+        assert(s.issue(2000));
+        s.now += 2500;
+        s.ctl.noteWake();
+        assert(s.ctl.waiting() && !s.ctl.isSleepHandover());
+        s.now += 500;
+        s.ctl.expire(s.now, true);
+        s.restore(2000);
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 500 && s.reply());
+        if (detach) { s.ctl.noteDetach(); s.ctl.resetAttach(); }
+        assert(!s.ctl.dirty() && !s.ctl.busy() && s.ctl.syncFloor(s.now));
+        assert(!s.ctl.sleepFaulted() && s.issue(0) && s.reply(1500));
+        assert(s.issue(100) && s.reply() && s.issue(0) && s.reply(100));
+    }
     // 6. Failure during sleep handover fails closed to withdraw() (100 mA).
     {
         Supply s;
@@ -1415,4 +1649,4 @@ static void sleepHandoverPolicy() {
     }
 }
 
-int main() { interruptedSamples(); pumpDelivery(); measurements(); sourceOffer(); standby(); stages(); rollback(); boundaries(); rejected(); gate(); bypass(); boardConfig(); pumpFaultLatch(); admission(); fixedPd12(); sleepHandoverPolicy(); }
+int main() { interruptedSamples(); pumpDelivery(); measurements(); sourceOffer(); standby(); stages(); floorSync(); rollback(); boundaries(); rejected(); gate(); bypass(); boardConfig(); pumpFaultLatch(); admission(); fixedPd12(); sleepHandoverPolicy(); }

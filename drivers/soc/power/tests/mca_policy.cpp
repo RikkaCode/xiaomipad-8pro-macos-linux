@@ -168,16 +168,29 @@ static void faults() {
     BLOCK(r.data.type = 8); BLOCK(r.data.verify = 1); BLOCK(r.data.otg = 1);
     BLOCK(r.data.wet = 1); BLOCK(r.data.suspend = 1);
     BLOCK(r.data.enable = 0); BLOCK(r.data.aiclOn = 2);
-    BLOCK(r.data.icl = 500);
+    for (unsigned ma : {0, 500, 1500, 3000}) {
+        Rig r;
+        r.data.icl = ma;
+        for (unsigned aicl : {0, 1, 2}) {
+            r.data.aiclOn = aicl;
+            auto d = r.step();
+            assert(d.fault && !d.safe && !strcmp(d.reason, "limit") && d.floorMismatch == (aicl <= 1));
+        }
+        r.data.aiclOn = 0;
+        r.expected = 1000;
+        assert(!r.step().floorMismatch);
+        r.expected = 100;
+        r.data.wet = 1;
+        assert(!r.step().floorMismatch);
+    }
     BLOCK(r.data.uv = 4499999); BLOCK(r.data.uv = 5500001); BLOCK(r.data.ua = 0);
     BLOCK(r.data.ua = 3500001); BLOCK(r.data.tbat = 0); BLOCK(r.data.tbat = 52);
     BLOCK(r.health.pumpOff = false); BLOCK(r.stop = true); BLOCK(r.suspended = true);
     for (unsigned i : {0,1}) {
         BLOCK(r.health.pack[i].status |= bq27z561::kStatusInit); BLOCK(r.health.pack[i].status |= 1u<<14);
         BLOCK(r.health.pack[i].status |= bq27z561::kStatusFd); BLOCK(r.health.pack[i].ok = false);
-        BLOCK(r.health.pack[i].voltageMv = 4371);
         BLOCK(r.data.fv = 0xffffffffu); BLOCK(r.data.fv = 0);
-        BLOCK(r.data.fv = 4520; r.health.pack[i].voltageMv = 4031);
+        BLOCK(r.data.fv = 5361);
         BLOCK(r.health.pack[i].tempDeciC = 520); BLOCK(r.health.pack[i].tempDeciC = 0);
         BLOCK(r.bypassFailed = true; r.health.pack[i].tempDeciC = 450);
         BLOCK(r.bypassFailed = true; r.health.pack[i].tempDeciC = 149);
@@ -286,6 +299,93 @@ static void faultPriority() {
             assert(!d.safe && !d.next && d.fault == (hazard != 0));
         }
     }
+}
+
+static void floatVoltage() {
+    // The second sample would normally request 500 mA. Until bypass is
+    // acknowledged, the only allowed action is disabling charging.
+    Rig floor;
+    assert(floor.step().safe);
+    floor.data.fv = 4520;
+    floor.health.pack[1].voltageMv = 4031;
+    auto entry = floor.step();
+    assert(entry.safe && entry.wantBypass && !entry.next && !entry.fcc && !entry.askHv());
+    floor.bypassFailed = true;
+    auto failed = floor.step();
+    assert(!failed.safe && !failed.wantBypass && !failed.next && !failed.fcc && !failed.askHv());
+    assert(!strcmp(failed.reason, "temperature"));
+    for (unsigned i : {0, 1}) {
+        for (unsigned fv : {5200, 5360}) {
+            Rig r;
+            r.follow(500, 480000);
+            r.data.status = 4; // Taper on a mapped PD source, no bypass or grace.
+            r.data.fv = fv;
+            r.health.pack[i].socPct = 90;
+            const int top = fv == 5200 ? 4420 : 4500;
+            for (int mv = 4371; mv <= top; ++mv) {
+                r.health.pack[i].voltageMv = mv;
+                auto d = r.step();
+                // The read-only ChargePolicy plan keeps charging at 1500 mA FCC.
+                // A nonzero plan.writes would also veto this PD sample as "model".
+                assert(d.safe && !d.fault && !d.wantBypass);
+                unsigned charge = 0, fcc = 0;
+                r.policy.reportModel([&](const char *key, unsigned value) {
+                    if (!strcmp(key, "ModelCharge")) charge = value;
+                    if (!strcmp(key, "ModelFccMa")) fcc = value;
+                });
+                assert(charge == 1 && fcc == 1500);
+            }
+            for (int mv : {top + 1, 4520}) {
+                r.health.pack[i].voltageMv = mv;
+                auto d = r.step();
+                assert(d.fault && !d.safe && !strcmp(d.reason, "pack"));
+            }
+        }
+        for (unsigned fv : {4520, 4400}) {
+            Rig r;
+            r.follow(500, 480000);
+            r.data.fv = fv;
+            auto &p = r.health.pack[i];
+            p.voltageMv = fv == 4520 ? 4030 : 3970;
+            auto d = r.step();
+            assert(d.safe && !d.wantBypass);
+            ++p.voltageMv;
+            // The second sample would ask for PPS without the thermal hold.
+            d = r.step();
+            assert(d.safe && d.wantBypass && !d.askHv() && !strcmp(d.bypassReason, "thermal"));
+            r.bypassFailed = true;
+            d = r.step();
+            assert(!d.safe && !d.fault && !strcmp(d.reason, "temperature"));
+            r.bypassFailed = false;
+            r.bypassOwned = true;
+            r.data.enable = 0;
+            p.voltageMv += 49;
+            d = r.step();
+            assert(d.safe && d.wantBypass && !d.askHv() && !strcmp(d.bypassReason, "thermal"));
+            ++p.voltageMv;
+            d = r.step();
+            assert(d.fault && !strcmp(d.reason, "pack"));
+        }
+    }
+    Rig r;
+    auto &p = r.health.pack[0];
+    p.voltageMv = 4395;
+    p.socPct = 90;
+    p.status |= bq27z561::kStatusFc;
+    auto d = r.step();
+    assert(d.safe && d.wantBypass && !strcmp(d.bypassReason, "full"));
+    p.voltageMv = 4031;
+    r.data.fv = 4520;
+    d = r.step();
+    assert(d.safe && d.wantBypass && !strcmp(d.bypassReason, "thermal"));
+    r.data.fv = 5360;
+    p.voltageMv = 4480;
+    d = r.step();
+    assert(d.safe && d.wantBypass && !strcmp(d.bypassReason, "full"));
+    p.status = 0;
+    r.limit = 80;
+    d = r.step();
+    assert(d.safe && d.wantBypass && !strcmp(d.bypassReason, "limit"));
 }
 
 static void thermalHysteresis() {
@@ -780,6 +880,32 @@ static void hvConfirmation() {
         r.c.rdo = (7u << 28) | ((mv / 20) << 9) | 40u;
         r.c.protocol = SM8750_CONTRACT_PPS; r.c.object = 7; r.c.mv = mv; r.c.ma = 2000;
     };
+    // A settled 9 V session stays eligible through CV on both mapped and
+    // grouped PD. Check the actual buck FCC separately from the model plan.
+    for (auto kind : {HvKind::FixedPd, HvKind::Pps}) for (bool grouped : {false, true}) {
+        Rig r;
+        const uint32_t rows[7][3] = {{3600, 11000, 4100}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+        if (grouped) {
+            sm8750_contract_clear_source(&r.c);
+            r.c.unmapped = 1;
+            r.c.last_error = SM8750_CONTRACT_RDO;
+        } else if (kind == HvKind::FixedPd) selectFixed(r, 9000);
+        else selectPps(r, 9000);
+        r.health.pack[1].socPct = 90;
+        for (unsigned fv : {5200, 5360}) {
+            r.data.fv = fv;
+            r.health.pack[1].voltageMv = fv == 5200 ? 4395 : 4480;
+            auto d = review(r, kind, true, false, 9000, grouped ? rows : nullptr);
+            assert(d.safe && d.hvActive && !d.wantBypass && !d.askHv());
+            assert(d.fcc == (kind == HvKind::Pps ? 4000u : 3000u));
+        }
+        r.data.fv = 4520;
+        r.health.pack[1].voltageMv = 4031;
+        auto d = review(r, kind, true, false, 9000, grouped ? rows : nullptr);
+        assert(d.safe && d.wantBypass && !d.next && !d.fcc && !d.askHv());
+        d = review(r, kind, true, true, 9000, grouped ? rows : nullptr);
+        assert(!d.safe && !d.askHv() && !strcmp(d.reason, "temperature"));
+    }
     for (unsigned mv : {9000u, 12000u}) {
         const auto kind = mv == 9000 ? HvKind::FixedPd : HvKind::FixedPd12;
         const unsigned limit = mv == 9000 ? 1600 : 1500;
@@ -1011,4 +1137,4 @@ static void workerHandoff() {
     c.unmapped = c.pd = 0;
     assert(current());
 }
-int main() { offers(); parser(); port(); ramp(); faults(); faultPriority(); thermalHysteresis(); readings(); unmappedOs4TypeCAndSag(); fixedPd12AndQcLimits(); hvConfirmation(); workerHandoff(); }
+int main() { offers(); parser(); port(); ramp(); faults(); faultPriority(); floatVoltage(); thermalHysteresis(); readings(); unmappedOs4TypeCAndSag(); fixedPd12AndQcLimits(); hvConfirmation(); workerHandoff(); }

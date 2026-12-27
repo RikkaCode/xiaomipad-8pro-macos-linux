@@ -391,7 +391,7 @@ static void fillGroupedSource(McaSource &src, Sm8750ChargeContract &c, uint64_t 
     assert(!c.valid && c.unmapped && c.last_error == SM8750_CONTRACT_RDO);
 }
 
-// CUKTECH 10 mini: APDO before Fixed PDOs -> invalid-list (c.unmapped=1, c.valid=0).
+// CUKTECH 10 mini: APDO before Fixed PDOs -> grouped-list (c.unmapped=1, c.valid=0).
 // A running PPS session must bridge same-source refreshes without dropping offer_ or
 // weakening permitUntil(), and fail closed on every invalid/detached/expired state.
 static void bridgeOffer() {
@@ -2122,7 +2122,24 @@ static void mippsActiveRdoRefreshStaysVerified() {
     }
 }
 
+#include "mca_worker.h"
+
 int main() {
+    worker::bypassFailures();
+    worker::sleepCachedLimits();
+    worker::sleepFloorReplies();
+    worker::sleepDuringFloorSync();
+    worker::vetoQueuedRaise();
+    for (bool hv : {true, false}) worker::repeatSleepRecovery(hv);
+    worker::lateSleepReplies();
+    for (unsigned initial : {100u, 500u})
+        for (bool thermal : {false, true})
+            for (bool icl : {false, true})
+                for (bool timeout : {false, true})
+                    worker::repeatSleep(initial, thermal, icl, timeout);
+    worker::wakeBeforeTimeout();
+    worker::sleepRaiseTimeout();
+    worker::sleepSourceChanges();
     bridgeOffer();
     statusAdvanceAndRetry();
     missedSleep();
