@@ -229,6 +229,7 @@ static bool map_nm_to_nmv2_pixel_format(uint16_t nm_fmt, nmv2_pixel_format_t *ou
         case NM_FMT_RGBA32_UINT:            *out = NMV2_FMT_RGBA32_UINT; return true;
         case NM_FMT_RGBA32_SINT:            *out = NMV2_FMT_RGBA32_SINT; return true;
         case NM_FMT_RGBA32_FLOAT:           *out = NMV2_FMT_RGBA32_FLOAT; return true;
+        case NM_FMT_DEPTH16_UNORM:          *out = NMV2_FMT_DEPTH16_UNORM; return true;
         case NM_FMT_DEPTH32_FLOAT:          *out = NMV2_FMT_DEPTH32_FLOAT; return true;
         case NM_FMT_STENCIL8:               *out = NMV2_FMT_STENCIL8; return true;
         case NM_FMT_DEPTH32_FLOAT_STENCIL8: *out = NMV2_FMT_DEPTH32_STENCIL8; return true;
@@ -1441,10 +1442,20 @@ static NmEmitStatus emit_mem_copy_ctx(EmitContext &ctx,
         if (head > 0ULL && head <= rem) {
             const NmEmitStatus hst = emit_mem_copy_m2m_chunked(ctx, cur_src, cur_dst, head);
             if (hst != NM_EMIT_OK) return hst;
+            const NmEmitStatus sst = ensure_room_or_split(ctx, 16u, 0u);
+            if (sst != NM_EMIT_OK) return sst;
+            nmv2_status_t wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_MEM_WRITES, nullptr, 0u);
+            if (wst != NMV2_OK) return map_nmv2_status(wst);
+            const uint32_t ev_inv = nmv2_a8xx_cp_event_write7(NMV2_EV_CACHE_INVALIDATE7);
+            wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_EVENT_WRITE7, &ev_inv, 1u);
+            if (wst != NMV2_OK) return map_nmv2_status(wst);
+            wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_FOR_IDLE, nullptr, 0u);
+            if (wst != NMV2_OK) return map_nmv2_status(wst);
             cur_src += head;
             cur_dst += head;
             rem -= head;
         }
+        bool did_a2d = false;
         while (rem >= 64ULL) {
             uint32_t row_bytes = 0u;
             uint32_t height = 1u;
@@ -1468,6 +1479,7 @@ static NmEmitStatus emit_mem_copy_ctx(EmitContext &ctx,
             nmv2_rect_t r{0u, 0u, width, height};
             const nmv2_status_t ast = nmv2_pm4_emit_blit_2d_surfaces(&ctx.stream, &ss, &r, &ds, &r, false);
             if (ast != NMV2_OK) return map_nmv2_status(ast);
+            did_a2d = true;
             ctx.ccu_or_a2d_dirty = true;
             ctx.has_gpu_writes = true;
             ctx.in_compute_mode = false;
@@ -1476,6 +1488,12 @@ static NmEmitStatus emit_mem_copy_ctx(EmitContext &ctx,
             rem -= chunk_bytes;
         }
         if (rem > 0ULL) {
+            if (did_a2d) {
+                const NmEmitStatus fst = ensure_room_or_split(ctx, 24u, 0u);
+                if (fst != NM_EMIT_OK) return fst;
+                const nmv2_status_t bst = nmv2_pm4_emit_rb_to_tpl1_barrier(&ctx.stream, true, false, true, true);
+                if (bst != NMV2_OK) return map_nmv2_status(bst);
+            }
             return emit_mem_copy_m2m_chunked(ctx, cur_src, cur_dst, rem);
         }
         return NM_EMIT_OK;
@@ -2355,7 +2373,8 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                     const auto &a = vi.attrs[ai];
                     const uint32_t dst_reg = a.dst_regid & 0xFFu;
                     const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
-                    if (a.buffer_index >= vi.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
+                    const bool shader_wants_float = ((a.dst_regid & 0x1000u) != 0u);
+                    if (a.buffer_index >= vi.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0x1FFFu) != 0u) {
                         return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "bad vtx attr");
                     }
                     if (next_vfd.vb_va[a.buffer_index] == 0ULL) {
@@ -2367,6 +2386,9 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                     const uint32_t hw_vfmt = map_vertex_format_a830(a.vertex_format, is_float, writemask, vswap);
                     if (hw_vfmt == static_cast<uint32_t>(NMV2_FMT6_NONE)) {
                         return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, c.opcode, "bad vtx fmt");
+                    }
+                    if (shader_wants_float) {
+                        is_float = true;
                     }
                     const bool instanced = (vi.bindings[a.buffer_index].step_function != 0u);
                     const uint32_t eff_wrmask = (shader_wrmask != 0u) ? shader_wrmask : writemask;
@@ -2431,8 +2453,14 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 draw.vertex_count = static_cast<uint32_t>(c.inline_args[1] >> 32u);
                 draw.instance_count = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
                 draw.base_instance = static_cast<uint32_t>(c.inline_args[2] >> 32u);
+                draw.base_vertex = 0;
                 draw.indexed = 0u;
+                draw.index_type = 0u;
+                draw.index_bo = nullptr;
+                draw.index_offset = 0ULL;
                 draw.is_indirect = 0u;
+                draw.indirect_iova = 0ULL;
+                draw.indirect_offset = 0ULL;
                 if (should_skip_draw_for_tile()) {
                     tile_pending_barrier_mask |= (draw.memory_barrier_mask & ~NMV2_BARRIER_FB_FETCH);
                     break;
@@ -2468,13 +2496,17 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 idx_bo.size = c.inline_args[4];
                 draw.primitive_type = map_prim_type(static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu));
                 draw.index_type = static_cast<uint32_t>(c.inline_args[1] >> 32u);
+                draw.vertex_start = 0u;
                 draw.vertex_count = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
                 draw.instance_count = static_cast<uint32_t>(c.inline_args[2] >> 32u);
                 draw.base_vertex = static_cast<int32_t>(c.inline_args[3] & 0xFFFFFFFFu);
                 draw.base_instance = static_cast<uint32_t>(c.inline_args[3] >> 32u);
                 draw.indexed = 1u;
                 draw.index_bo = &idx_bo;
+                draw.index_offset = 0ULL;
                 draw.is_indirect = 0u;
+                draw.indirect_iova = 0ULL;
+                draw.indirect_offset = 0ULL;
                 if (should_skip_draw_for_tile()) {
                     tile_pending_barrier_mask |= (draw.memory_barrier_mask & ~NMV2_BARRIER_FB_FETCH);
                     break;
@@ -2506,7 +2538,15 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 draw.primitive_type = map_prim_type(static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu));
                 const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[1] >> 32u);
                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                draw.vertex_start = 0u;
+                draw.vertex_count = 0u;
+                draw.instance_count = 1u;
+                draw.base_vertex = 0;
+                draw.base_instance = 0u;
                 draw.indexed = 0u;
+                draw.index_type = 0u;
+                draw.index_bo = nullptr;
+                draw.index_offset = 0ULL;
                 draw.is_indirect = 1u;
                 draw.indirect_iova = c.inline_args[0];
                 draw.indirect_offset = 0ULL;
@@ -2584,8 +2624,14 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 idx_bo.size = static_cast<uint64_t>(max_indices) * ((idx_type == NM_INDEX_TYPE_UINT32) ? 4u : 2u);
                 draw.primitive_type = map_prim_type(prim_type);
                 draw.index_type = idx_type;
+                draw.vertex_start = 0u;
+                draw.vertex_count = 0u;
+                draw.instance_count = 1u;
+                draw.base_vertex = 0;
+                draw.base_instance = 0u;
                 draw.indexed = 1u;
                 draw.index_bo = &idx_bo;
+                draw.index_offset = 0ULL;
                 draw.is_indirect = 1u;
                 draw.indirect_iova = ind_va;
                 draw.indirect_offset = 0ULL;
@@ -3682,13 +3728,28 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     float df = 1.0f;
                     std::memcpy(&df, &dc, 4u);
                     rp.clear_depth = static_cast<double>(df);
+                    const bool has_stencil_actions =
+                        (rp_pl.depth_stencil.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u;
+                    const nmv2_load_action_t decoded_s_load = has_stencil_actions
+                        ? static_cast<nmv2_load_action_t>(
+                              (rp_pl.depth_stencil.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) &
+                              NM_ATT_FLAG_STENCIL_LOAD_MASK)
+                        : rp.depth_load_action;
+                    const nmv2_store_action_t decoded_s_store = has_stencil_actions
+                        ? static_cast<nmv2_store_action_t>(
+                              (rp_pl.depth_stencil.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) &
+                              NM_ATT_FLAG_STENCIL_STORE_MASK)
+                        : rp.depth_store_action;
                     if (rp_pl.depth_stencil.pixel_format == NM_FMT_STENCIL8) {
+                        const bool had_stencil_bo = (rp.depth_surface.bo != nullptr);
                         sbo = dbo;
                         rp.stencil_surface = rp.depth_surface;
-                        rp.stencil_surface.bo = &sbo;
+                        rp.stencil_surface.bo = had_stencil_bo ? &sbo : nullptr;
                         rp.depth_surface = {};
-                        rp.stencil_load_action = rp.depth_load_action;
-                        rp.stencil_store_action = rp.depth_store_action;
+                        rp.depth_load_action = NMV2_LOAD_DONT_CARE;
+                        rp.depth_store_action = NMV2_STORE_DONT_CARE;
+                        rp.stencil_load_action = decoded_s_load;
+                        rp.stencil_store_action = decoded_s_store;
                         rp.clear_stencil = rp_pl.stencil_clear_value;
                     } else if (has_sep_stencil_desc) {
                         if (sep_stencil_desc.layout == NM_LAYOUT_UBWC_4) {
@@ -3699,6 +3760,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                                                   &sbo, &rp.stencil_surface);
                         rp.stencil_load_action = static_cast<nmv2_load_action_t>(sep_stencil_desc.load_action);
                         rp.stencil_store_action = static_cast<nmv2_store_action_t>(sep_stencil_desc.store_action);
+                        rp.clear_stencil = rp_pl.stencil_clear_value;
+                    } else if (rp_pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                        rp.stencil_load_action = decoded_s_load;
+                        rp.stencil_store_action = decoded_s_store;
                         rp.clear_stencil = rp_pl.stencil_clear_value;
                     }
                 }
@@ -4744,6 +4809,12 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     !map_nm_to_nmv2_pixel_format(static_cast<uint16_t>((cmd.inline_args[4] >> 16u) & 0xFFFFu), &dpf)) {
                     return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "copy tex fmt");
                 }
+                /* Adreno Gen8 TPL1 cannot sample FMT6_A8_UNORM (0x02) reliably (returns 0 in .w);
+                 * raw 1-byte A8<->A8 2D copies are bit-identical as R8_UNORM (FMT6_8_UNORM). */
+                if (spf == NMV2_FMT_A8_UNORM && dpf == NMV2_FMT_A8_UNORM) {
+                    spf = NMV2_FMT_R8_UNORM;
+                    dpf = NMV2_FMT_R8_UNORM;
+                }
                 if (ensure_room_or_split(ctx, 112u, 2u) != NM_EMIT_OK) {
                     return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "copy tex budget");
                 }
@@ -4794,6 +4865,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     if (!resolve_b2t_copy_format(cp.pixel_format, &pf, &b2t_bw, &b2t_bh, &b2t_block_bytes)) {
                         return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t fmt");
                     }
+                }
+                /* Raw 1-byte buffer<->A8_UNORM 2D copies must use FMT6_8_UNORM on Gen8 TPL1. */
+                if (pf == NMV2_FMT_A8_UNORM) {
+                    pf = NMV2_FMT_R8_UNORM;
                 }
                 if ((cp.origin_x % b2t_bw) != 0u || (cp.origin_y % b2t_bh) != 0u) {
                     return fail_at(NM_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t block origin");
@@ -4871,6 +4946,23 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             : emit_mem_copy_ctx(ctx, t_row, b_row, row_bytes);
                         if (rst != NM_EMIT_OK) return fail_at(rst, __FILE__, __LINE__, ci, cmd.opcode, "b2t linear row");
                     }
+                    if (ensure_room_or_split(ctx, 24u, 0u) != NM_EMIT_OK) {
+                        return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "b2t linear sync");
+                    }
+                    if (ctx.ccu_or_a2d_dirty) {
+                        const nmv2_status_t bst = nmv2_pm4_emit_rb_to_tpl1_barrier(&ctx.stream, true, false, true, true);
+                        if (bst != NMV2_OK) return fail_at(map_nmv2_status(bst), __FILE__, __LINE__, ci, cmd.opcode, "b2t linear ccu");
+                    } else {
+                        nmv2_status_t wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_MEM_WRITES, nullptr, 0u);
+                        if (wst != NMV2_OK) return fail_at(map_nmv2_status(wst), __FILE__, __LINE__, ci, cmd.opcode, "b2t linear wmw");
+                        const uint32_t ev_inv = nmv2_a8xx_cp_event_write7(NMV2_EV_CACHE_INVALIDATE7);
+                        wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_EVENT_WRITE7, &ev_inv, 1u);
+                        if (wst != NMV2_OK) return fail_at(map_nmv2_status(wst), __FILE__, __LINE__, ci, cmd.opcode, "b2t linear inv");
+                        wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_FOR_IDLE, nullptr, 0u);
+                        if (wst != NMV2_OK) return fail_at(map_nmv2_status(wst), __FILE__, __LINE__, ci, cmd.opcode, "b2t linear wfi");
+                    }
+                    ctx.cp_mem_write_dirty = false;
+                    ctx.has_gpu_writes = true;
                     push_prof_blit(prof_bt_start, prof_bt_kind, cp.copy_width, cp.copy_height, cp.pixel_format, 1u, 1u);
                     reset_barrier_satisfied(ctx);
                     break;
