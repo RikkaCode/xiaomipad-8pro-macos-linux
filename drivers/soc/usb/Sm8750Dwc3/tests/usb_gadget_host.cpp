@@ -1537,11 +1537,14 @@ static void wallIdleScenario(bool quiet)
     }
 
     // 4. Transient <500 ms kRoleEmpty glitch never drops RUN_STOP or COM7.
+    ++h.detaches;
+    h.portEmpty = true;
     h.now += 10000;
     g.tick(G::kRoleEmpty);
     h.now += 400000;
     g.tick(G::kRoleEmpty);
     CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && g.configured());
+    h.portEmpty = false;
     g.tick(G::kRoleDataHost);
     CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && g.configured());
 
@@ -1549,13 +1552,26 @@ static void wallIdleScenario(bool quiet)
     g.tick(G::kRoleWallCharger);
     CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && g.configured());
 
-    // 6. Real unplug (kRoleEmpty >= 500 ms): enters wall-idle, clears RUN_STOP and override, masks DEVTEN.
-    h.detaches = 1;
+    // 6. With VBUS forced valid, unplug can look like L2 alone. Configuration survives until idle entry.
+    h.regs[DSTS] |= 3u << 18;
+    h.devEvent(DEVT_LINK_CHANGE, 3);
+    g.poll();
+    CHECK(g.stats.linkState == 3 && g.hostThere() && g.configured() && h.overrideOn);
+    CHECK(usbWait(60000, g.wallIdleEnabled(), g.wallIdle(), g.configured(), dstsLinkState(h.rd(DSTS)), true).ms == 250);
+    g.tick(G::kRoleTypec3Charger);
+    h.now += 600000;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(g.configured() && !g.wallIdle() && !g.tickDueUs());   // suspend alone is no detach
+    ++h.detaches;
     h.portEmpty = true;
     h.now += 10000;
     g.tick(G::kRoleEmpty);
-    CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP));
-    h.now += 500000;
+    CHECK(g.configured() && !g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP));
+    CHECK(g.tickDueUs() == h.now + 500000);
+    h.now += 499999;
+    g.tick(G::kRoleEmpty);
+    CHECK(g.configured() && !g.wallIdle() && h.overrideOn);
+    ++h.now;
     g.tick(G::kRoleEmpty);
     CHECK(g.wallIdle() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn && h.regs[DEVTEN] == 0);
     CHECK(!g.configured() && g.wallIdleEntries() == 1 && g.wallIdleExits() == 0);
@@ -1652,9 +1668,534 @@ static void wallIdleScenario(bool quiet)
     // Plugging PC after wake exits wall-idle immediately.
     g.tick(G::kRoleDataHost);
     CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn);
-    // <500 ms swap from unconfigured PC straight to wall charger clears hostSeen_ and enters wall-idle.
+    // A direct swap from an unconfigured PC to a PD charger enters wall-idle.
     g.tick(G::kRoleWallCharger);
     CHECK(g.wallIdle() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn);
+  }
+  auto start = [](FakeHal &h, G &g) {
+    g.bind(&h, 2, kProduct);
+    g.setWallIdleEnabled(true);
+    h.regs[DSTS] = DSTS_DEVCTRLHLT;
+    CHECK(g.init() && g.run(10));
+    h.now = 1000000;
+  };
+  // UCSI may see both the unplug and the charger before the next pass. No DWC3 disconnect follows.
+  {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    enumerate(h, g, 5, G::kRoleDataHost);
+    h.regs[DSTS] |= 3u << 18;
+    h.devEvent(DEVT_LINK_CHANGE, 3);
+    g.poll();
+    ++h.detaches;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(g.configured() && h.overrideOn && g.tickDueUs() == h.now + 500000);
+    h.now += 500000;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(g.wallIdle() && !g.configured() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn);
+  }
+  // An unconfigured DFP can be swapped straight for a charger. A reset from the new PC
+  // in the same pass as the old detach must win over both the detach and the role transition.
+  for (bool newPc : {false, true}) {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    h.devEvent(DEVT_RESET);
+    g.poll();
+    g.tick(G::kRoleDataHost);
+    if (newPc) {
+      ++h.detaches;
+      h.devEvent(DEVT_RESET);
+      g.poll();
+    }
+    g.tick(G::kRoleTypec3Charger);
+    h.now += 500000;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(g.wallIdle() == !newPc && h.overrideOn == newPc && bool(h.regs[DCTL] & DCTL_RUN_STOP) == newPc);
+  }
+  // A new DFP needs the full enumeration window, even when the presence word
+  // changed to empty ahead of the role and the new partner advertises the same mode.
+  for (uint8_t role : {G::kRoleTypec3Charger, G::kRoleWallCharger}) {
+    auto reattach = [&](bool suspended, uint8_t emptySample, uint64_t gapUs) {
+      FakeHal h;
+      G g{};
+      start(h, g);
+      if (suspended) {
+        enumerate(h, g, 5, G::kRoleDataHost);
+        h.regs[DSTS] |= 3u << 18;
+        h.devEvent(DEVT_LINK_CHANGE, 3);
+        g.poll();
+      }
+      ++h.detaches;
+      h.portEmpty = true;
+      g.tick(emptySample);
+      CHECK(g.lastUsbcRole() == G::kRoleEmpty);
+      h.now += gapUs;
+      h.portEmpty = false;
+      g.tick(role);
+      const uint64_t due = h.now + 500000;
+      CHECK(!g.wallIdle() && h.overrideOn && g.tickDueUs() == due);
+      h.now += 250000;
+      g.tick(role);
+      CHECK(!g.wallIdleEntries() && g.configured() == suspended && (h.regs[DCTL] & DCTL_RUN_STOP));
+      h.now = due - 1;
+      g.tick(role);
+      CHECK(!g.wallIdle() && h.overrideOn);
+      ++h.now;
+      g.tick(role);
+      CHECK(g.wallIdle() && !h.overrideOn && !g.configured() && !(h.regs[DCTL] & DCTL_RUN_STOP));
+    };
+    reattach(false, G::kRoleEmpty, 500000);
+    reattach(true, G::kRoleEmpty, 250000);
+    reattach(false, role, 250000);
+    reattach(true, role, 250000);
+  }
+  // SETUP or RESET can arrive after the thread polled, just before the idle decision.
+  for (uint8_t role : {G::kRoleTypec3Charger, G::kRoleWallCharger}) {
+    for (bool reset : {false, true}) {
+      FakeHal h;
+      G g{};
+      start(h, g);
+      ++h.detaches;
+      h.portEmpty = true;
+      g.tick(G::kRoleEmpty);
+      h.now += 500000;
+      h.portEmpty = false;
+      g.tick(role);
+      const uint32_t enabled = h.regs[DEVTEN];
+      h.now += 499998;
+      CHECK(!g.poll());
+      ++h.now;
+      if (reset) h.devEvent(DEVT_RESET);
+      else h.complete(0, setupBytes(0x80, 6, 0x0100, 0, 18));
+      CHECK(h.regs[GEVNTCOUNT] == 4);
+      ++h.now;
+      g.tick(role);
+      CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn && h.regs[DEVTEN] == enabled);
+      CHECK(h.regs[GEVNTCOUNT] == 4);
+      CHECK(g.poll() == 1 && !h.regs[GEVNTCOUNT]);
+      g.tick(role);
+      CHECK(reset ? g.stats.resets == 1 && h.eps[0].active : g.stats.setups == 1 && g.ep0Active() && h.eps[1].active);
+      CHECK(!g.wallIdleEntries());
+    }
+  }
+  // Presence can name the new partner while the role word still says empty.
+  {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    ++h.detaches;
+    h.portEmpty = true;
+    g.tick(G::kRoleEmpty);
+    h.now += 500000;
+    h.portEmpty = false;
+    g.tick(G::kRoleEmpty);
+    CHECK(!g.wallIdle() && !g.tickDueUs() && (h.regs[DCTL] & DCTL_RUN_STOP));
+    h.now += 250000;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(!g.wallIdle() && g.tickDueUs() == h.now + 500000);
+    h.now += 499999;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(!g.wallIdleEntries() && h.overrideOn);
+    ++h.now;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(g.wallIdle() && !h.overrideOn);
+  }
+  // A PD report one microsecond after a DFP reset must leave EP0 ready for enumeration.
+  {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    ++h.detaches;
+    h.portEmpty = true;
+    g.tick(G::kRoleEmpty);
+    h.now += 250000;
+    h.portEmpty = false;
+    g.tick(G::kRoleTypec3Charger);
+    h.now += 499999;
+    h.devEvent(DEVT_RESET);
+    g.poll();
+    g.tick(G::kRoleDataHost);
+    ++h.now;
+    g.tick(G::kRoleWallCharger);
+    CHECK(!g.wallIdle() && h.eps[0].active && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn);
+    // A second role bounce still belongs to this reset.
+    ++h.now;
+    g.tick(G::kRoleDataHost);
+    g.tick(G::kRoleWallCharger);
+    CHECK(!g.wallIdle() && h.eps[0].active);
+    h.now += 499999;
+    g.tick(G::kRoleWallCharger);
+    CHECK(!g.wallIdleEntries() && h.eps[0].active);
+    if (h.eps[0].active) {
+      h.complete(0, setupBytes(0x80, 6, 0x0100, 0, 18));
+      g.poll();
+      ++h.now;
+      g.tick(G::kRoleWallCharger);
+      CHECK(g.ep0Active() && !g.wallIdleEntries());
+    }
+  }
+  // Fresh host traffic one microsecond before expiry invalidates the charger sample.
+  {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    g.tick(G::kRoleTypec3Charger);
+    h.now += 499999;
+    h.complete(0, setupBytes(0x80, 6, 0x0100, 0, 18));
+    g.poll();
+    g.tick(G::kRoleTypec3Charger);
+    ++h.now;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(!g.wallIdleEntries() && h.overrideOn && (h.regs[DCTL] & DCTL_RUN_STOP));
+    CHECK(g.stats.setups == 1 && g.ep0Active() && h.eps[1].active);
+    g.tick(G::kRoleDataHost);
+    g.tick(G::kRoleWallCharger);
+    CHECK(g.ep0Active() && !g.wallIdleEntries());
+  }
+  for (unsigned event : {DEVT_LINK_CHANGE, DEVT_WAKEUP, DEVT_CONNECT_DONE, DEVT_RESET}) {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    g.tick(G::kRoleTypec3Charger);
+    h.now += 499999;
+    h.devEvent(event);
+    g.poll();
+    g.tick(G::kRoleTypec3Charger);
+    ++h.now;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(!g.wallIdleEntries() && h.overrideOn && (h.regs[DCTL] & DCTL_RUN_STOP));
+  }
+  // A new mode or a detach and reattach between polls invalidates the previous window.
+  for (uint8_t role : {G::kRoleWallCharger, G::kRoleTypec3Charger}) {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    g.tick(G::kRoleTypec3Charger);
+    h.now += 500000;
+    if (role == G::kRoleTypec3Charger) ++h.detaches;
+    g.tick(role);
+    CHECK(!g.wallIdle() && g.tickDueUs() == h.now + 500000);
+    h.now += 499999;
+    enumerate(h, g, 6, role);
+    CHECK(g.configured() && !g.wallIdleEntries() && h.overrideOn);
+  }
+  // An Unknown refresh neither disqualifies a charger swap nor permits a halt.
+  for (uint8_t role : {G::kRoleTypec3Charger, G::kRoleWallCharger}) {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    h.devEvent(DEVT_RESET);
+    g.poll();
+    g.tick(G::kRoleDataHost);
+    h.now += 250000;
+    g.tick(role);
+    const uint64_t due = h.now + 500000;
+    CHECK(g.tickDueUs() == due);
+    h.now += 250000;
+    g.tick(G::kRoleUnknown);
+    CHECK(!g.wallIdle() && g.tickDueUs() == due);
+    h.now += 300;
+    g.tick(role);
+    CHECK(!g.wallIdle() && g.tickDueUs() == due);
+    h.now = due - 1;
+    g.tick(role);
+    CHECK(!g.wallIdle() && h.overrideOn);
+    ++h.now;
+    g.tick(role);
+    CHECK(g.wallIdle() && !(h.regs[DCTL] & DCTL_RUN_STOP));
+    h.now = 3500000;
+    g.tick(role);
+    CHECK(g.wallIdleEntries() == 1 && !h.overrideOn);
+  }
+  // A prolonged stale period must not leave an expired deadline in the wait set.
+  // A new reset during it cancels the old swap, even when the same role returns.
+  for (bool reset : {false, true}) {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    h.devEvent(DEVT_RESET);
+    g.poll();
+    g.tick(G::kRoleDataHost);
+    g.tick(G::kRoleTypec3Charger);
+    h.now += 500000;
+    g.tick(G::kRoleUnknown);
+    CHECK(!g.wallIdleEntries() && !g.tickDueUs());
+    if (reset) {
+      h.devEvent(DEVT_RESET);
+      g.poll();
+      g.tick(G::kRoleUnknown);
+    }
+    h.now += 250000;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(g.wallIdle() == !reset && h.overrideOn == reset);
+  }
+  // Only traffic after L2 can protect a new host across a detach. L2 may be in the
+  // same batch as the final OUT, or queued between poll() and the role sample.
+  enum class Bulk { none, beforeL2, queuedBeforeL2, splitBeforeL2, afterL2, splitWithReset };
+  for (bool empty : {false, true}) {
+    for (Bulk bulk : {Bulk::none, Bulk::beforeL2, Bulk::queuedBeforeL2, Bulk::splitBeforeL2,
+                      Bulk::afterL2, Bulk::splitWithReset}) {
+      FakeHal h;
+      G g{};
+      start(h, g);
+      enumerate(h, g, 5, G::kRoleDataHost);
+      const unsigned out = physOf(bulkEp(1), false);
+      const bool split = bulk == Bulk::splitBeforeL2 || bulk == Bulk::splitWithReset;
+      const bool active = bulk == Bulk::afterL2 || bulk == Bulk::splitWithReset;
+      const bool pending = split || bulk == Bulk::queuedBeforeL2;
+      if (bulk == Bulk::beforeL2 || pending) h.complete(out, "old");
+      if (split) CHECK(g.poll() == 1);
+      h.regs[DSTS] |= 3u << 18;
+      h.devEvent(DEVT_LINK_CHANGE, 3);
+      if (bulk == Bulk::afterL2) h.complete(out, "new");
+      if (bulk == Bulk::splitWithReset) h.devEvent(DEVT_RESET);
+      if (!pending) CHECK(g.poll() == (bulk == Bulk::none ? 1u : 2u));
+      ++h.detaches;
+      h.portEmpty = empty;
+      g.tick(G::kRoleDataHost);
+      h.portEmpty = false;
+      if (pending) {
+        g.poll();
+        CHECK(g.stats.linkState == 3 && !h.regs[GEVNTCOUNT]);
+      }
+      if (bulk != Bulk::none) CHECK(h.rx[1] == (bulk == Bulk::afterL2 ? "new" : "old"));
+      for (int i = 0; i <= 10; ++i) {
+        g.tick(G::kRoleTypec3Charger);
+        if (i == 2 || i == 10) {
+          CHECK(g.wallIdle() == !active && g.configured() == (bulk == Bulk::afterL2));
+          CHECK(bool(h.regs[DCTL] & DCTL_RUN_STOP) == active && h.overrideOn == active);
+        }
+        h.now += 250000;
+      }
+      CHECK(g.wallIdleEntries() == (active ? 0u : 1u));
+    }
+  }
+  // The empty interval can pass entirely between role samples. U0 may then
+  // reach poll() with the request or one pass ahead of it.
+  enum class Detach { queuedL2, queuedU0, betweenPolls, pendingRequest };
+  for (uint8_t role : {G::kRoleTypec3Charger, G::kRoleWallCharger}) {
+    auto resume = [&](bool setup, bool batched, Detach timing) {
+      FakeHal h;
+      G g{};
+      start(h, g);
+      enumerate(h, g, 5, G::kRoleDataHost);
+      const unsigned out = physOf(bulkEp(1), false);
+      h.complete(out, "old");
+      CHECK(g.poll() == 1 && h.rx[1] == "old");
+      g.pump();
+      h.regs[DSTS] |= 3u << 18;
+      h.devEvent(DEVT_LINK_CHANGE, 3);
+      const bool sampled = timing != Detach::queuedL2;
+      if (sampled) {
+        CHECK(g.poll() == 1 && g.stats.linkState == 3);
+        g.tick(G::kRoleDataHost);
+        CHECK(g.poll() == 0);
+      }
+      auto queueResume = [&] {
+        h.regs[DSTS] &= ~(0xfu << 18);
+        h.devEvent(DEVT_LINK_CHANGE, 0);
+      };
+      ++h.detaches;
+      h.portEmpty = true;
+      if (timing == Detach::queuedU0) queueResume();
+      if (timing == Detach::queuedL2 || timing == Detach::queuedU0) g.tick(G::kRoleEmpty);
+      if (sampled) h.now += 300;
+      h.portEmpty = false;
+      if (timing != Detach::queuedU0) queueResume();
+      const bool pending = timing == Detach::pendingRequest;
+      if (pending) CHECK(g.poll() == 1 && g.stats.linkState == 0);
+      if (setup) h.complete(0, setupBytes(0x80, 6, 0x0100, 0, 18));
+      else h.complete(out, "new");
+      if (pending) g.tick(role);
+      const unsigned events = 1u + !pending + !sampled;   // request, plus any unpolled U0 and L2
+      if (!batched) {
+        CHECK(g.poll() == events && g.stats.linkState == 0);
+        g.tick(role);
+      }
+      h.now += 10000;
+      h.regs[DSTS] |= 3u << 18;
+      h.devEvent(DEVT_LINK_CHANGE, 3);
+      CHECK(g.poll() == (batched ? events + 1 : 1u) && g.stats.linkState == 3);
+      CHECK(setup ? g.ep0Active() : h.rx[1] == "oldnew");
+      g.tick(role);
+      h.now += 500000;
+      g.tick(role);
+      CHECK(!g.wallIdleEntries() && g.configured() && h.overrideOn && (h.regs[DCTL] & DCTL_RUN_STOP));
+      if (setup) CHECK(g.ep0Active() && h.eps[1].active);
+      // A later unplug without another resume must retire this session.
+      ++h.detaches;
+      g.tick(role);
+      h.now += 500000;
+      g.tick(role);
+      CHECK(g.wallIdle() && !g.configured() && !h.overrideOn && !(h.regs[DCTL] & DCTL_RUN_STOP));
+    };
+    for (bool setup : {false, true}) {
+      for (bool batched : {false, true}) {
+        for (Detach timing : {Detach::queuedL2, Detach::queuedU0, Detach::betweenPolls, Detach::pendingRequest})
+          resume(setup, batched, timing);
+      }
+    }
+  }
+  // A queued GET_DESCRIPTOR defers the detach sample until after the next
+  // suspend. The request belongs to the PC that just started enumeration.
+  for (uint8_t role : {G::kRoleTypec3Charger, G::kRoleWallCharger}) {
+    for (bool explicitU0 : {false, true}) {
+      FakeHal h;
+      G g{};
+      start(h, g);
+      enumerate(h, g, 5, G::kRoleDataHost);
+      h.regs[DSTS] |= 3u << 18;
+      h.devEvent(DEVT_LINK_CHANGE, 3);
+      CHECK(g.poll() == 1 && g.stats.linkState == 3);
+      g.tick(G::kRoleDataHost);
+      ++h.detaches;
+      h.portEmpty = true;
+      h.now += 300;
+      h.portEmpty = false;
+      h.regs[DSTS] &= ~(0xfu << 18);
+      if (explicitU0) h.devEvent(DEVT_LINK_CHANGE, 0);
+      h.hostReset();
+      h.devEvent(DEVT_CONNECT_DONE);
+      CHECK(g.poll() == (explicitU0 ? 3u : 2u) && g.stats.linkState == 0 && !g.configured());
+      h.complete(0, setupBytes(0x80, 6, 0x0100, 0, 18));
+      g.tick(role);
+      h.now += 10000;
+      h.regs[DSTS] |= 3u << 18;
+      h.devEvent(DEVT_LINK_CHANGE, 3);
+      CHECK(g.poll() == 2 && g.stats.linkState == 3 && g.ep0Active());
+      g.tick(role);
+      const uint64_t due = h.now + 500000;
+      for (uint64_t at : {due - 1, due}) {
+        h.now = at;
+        g.tick(role);
+        CHECK(!g.wallIdleEntries() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn);
+        CHECK(g.ep0Active() && h.eps[1].active);
+      }
+    }
+  }
+  // A bus reset or reconnect can end L2 without passing through wall-idle.
+  for (unsigned event : {DEVT_RESET, DEVT_CONNECT_DONE, DEVT_DISCONNECT}) {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    h.devEvent(DEVT_LINK_CHANGE, 3);
+    h.devEvent(event);
+    CHECK(g.poll() == 2 && g.stats.linkState == 0);
+  }
+  // UCSI can report detach before the controller has even queued L2. The last
+  // OUT belongs to the old PC, but traffic after detach must still win.
+  enum class Later { none, reset, setup, out };
+  for (uint8_t sample : {G::kRoleEmpty, G::kRoleDataHost}) {
+    for (uint8_t role : {G::kRoleTypec3Charger, G::kRoleWallCharger}) {
+      auto delayedL2 = [&](Later later, bool replug) {
+        FakeHal h;
+        G g{};
+        start(h, g);
+        enumerate(h, g, 5, G::kRoleDataHost);
+        if (replug) {
+          // The next PC enumerates without an explicit U0 link change.
+          h.regs[DSTS] |= 3u << 18;
+          h.devEvent(DEVT_LINK_CHANGE, 3);
+          CHECK(g.poll() == 1 && g.stats.linkState == 3);
+          ++h.detaches;
+          h.portEmpty = true;
+          g.tick(G::kRoleEmpty);
+          h.now += 500000;
+          g.tick(G::kRoleEmpty);
+          CHECK(g.wallIdle() && !g.configured() && !h.overrideOn);
+          h.portEmpty = false;
+          g.tick(G::kRoleDataHost);
+          h.regs[DSTS] &= ~(0xfu << 18);
+          enumerate(h, g, 9, G::kRoleDataHost);
+          CHECK(g.configured() && g.stats.address == 9 && g.stats.linkState == 0);
+        }
+        const unsigned entries = replug ? 1u : 0u;
+        const unsigned out = physOf(bulkEp(1), false);
+        h.complete(out, "old");
+        CHECK(g.poll() == 1 && h.rx[1] == "old" && !h.regs[GEVNTCOUNT]);
+        ++h.detaches;
+        h.portEmpty = true;
+        g.tick(sample);
+        h.now += 5000;
+        h.regs[DSTS] |= 3u << 18;
+        h.devEvent(DEVT_LINK_CHANGE, 3);
+        CHECK(g.poll() == 1 && g.stats.linkState == 3);
+        g.tick(G::kRoleEmpty);
+        h.now += 245000;
+        h.portEmpty = false;
+        g.tick(role);
+        const uint64_t due = h.now + 500000;
+        CHECK(g.configured() && g.tickDueUs() == due);
+        h.now = due - 1;
+        if (later == Later::reset) h.devEvent(DEVT_RESET);
+        if (later == Later::setup) h.complete(0, setupBytes(0x80, 6, 0x0100, 0, 18));
+        if (later == Later::out) {
+          g.pump();
+          h.complete(out, "new");
+        }
+        const bool active = later != Later::none;
+        CHECK(g.poll() == (active ? 1u : 0u));
+        g.tick(role);
+        CHECK(g.wallIdleEntries() == entries && h.overrideOn && (h.regs[DCTL] & DCTL_RUN_STOP));
+        if (later == Later::setup) CHECK(g.ep0Active());
+        if (later == Later::out) CHECK(h.rx[1] == "oldnew");
+        for (uint64_t at : {due, due + 2000000}) {
+          h.now = at;
+          g.tick(role);
+          CHECK(g.wallIdle() == !active && g.wallIdleEntries() == entries + !active);
+          CHECK(bool(h.regs[DCTL] & DCTL_RUN_STOP) == active && h.overrideOn == active);
+          CHECK(g.configured() == (later == Later::setup || later == Later::out));
+        }
+      };
+      for (Later later : {Later::none, Later::reset, Later::setup, Later::out}) delayedL2(later, false);
+      delayedL2(Later::none, true);
+    }
+  }
+  // A 1.05 s charger cycle leaves time for a fresh debounce after its brief empty interval.
+  {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(!g.hostThere() && g.tickDueUs() == 1500000);
+    h.now += 250000;
+    ++h.detaches;
+    h.portEmpty = true;
+    g.tick(G::kRoleEmpty);
+    h.now += 250000;
+    h.portEmpty = false;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(!g.wallIdle() && g.tickDueUs() == 2000000);
+    h.now = 2000000;
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(g.wallIdle() && !g.tickDueUs() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn);
+    h.now = 2050000;
+    g.tick(G::kRoleEmpty);
+    g.tick(G::kRoleTypec3Charger);
+    CHECK(g.wallIdle() && g.wallIdleEntries() == 1 && !g.wallIdleExits());
+  }
+  // C-to-C hosts can advertise 3 A before BC1.2 or a reset identifies them.
+  for (bool reset : {false, true}) {
+    FakeHal h;
+    G g{};
+    start(h, g);
+    g.tick(G::kRoleTypec3Charger);
+    h.now += 499999;
+    if (reset) {
+      h.devEvent(DEVT_RESET);
+      g.poll();
+      CHECK(!g.tickDueUs());
+    }
+    const uint8_t role = reset ? G::kRoleTypec3Charger : G::kRoleDataHost;
+    g.tick(role);
+    CHECK(!g.tickDueUs());
+    h.now += 600000;
+    g.tick(role);
+    CHECK(!g.wallIdleEntries() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn);
+    enumerate(h, g, 8, G::kRoleDataHost);
+    CHECK(g.configured() && !g.wallIdleEntries());
   }
   std::printf("wall-idle: PC DFP/stale/glitch immunity, PD wall-charger release, C2C bounce hold, PC reconnect, wake hold, rollback\n");
 }
@@ -1682,7 +2223,15 @@ static void tickDeadlines()
   sendSetup(h, g, setupBytes(0x80, 6, 0x0100, 0, 18));   // a status stage that never comes
   h.complete(1);
   step(g);
-  h.now = g.tickDueUs() - 1;
+  const uint64_t ep0Due = g.tickDueUs();
+  g.setWallIdleEnabled(true);
+  h.portEmpty = true;
+  g.tick(G::kRoleEmpty);
+  CHECK(g.tickDueUs() == h.now + 500000 && g.tickDueUs() < ep0Due);
+  h.portEmpty = false;
+  g.tick(G::kRoleDataHost);
+  CHECK(g.tickDueUs() == ep0Due);
+  h.now = ep0Due - 1;
   g.tick();
   CHECK(g.stats.ep0Timeouts == 0);
   h.now = g.tickDueUs();
@@ -1693,7 +2242,13 @@ static void tickDeadlines()
   CHECK(g.configured() && g.hostThere() && g.tickDueUs() == 0);   // a configured host that says nothing
   h.devEvent(DEVT_DISCONNECT);
   step(g);
-  CHECK(!g.hostThere() && g.tickDueUs() == 0);
+  CHECK(!g.hostThere() && !g.configured() && g.tickDueUs() == 0);
+  h.portEmpty = true;
+  g.tick(G::kRoleEmpty);
+  CHECK(g.tickDueUs() == h.now + 500000);
+  h.portEmpty = false;
+  g.tick(G::kRoleUnknown);
+  CHECK(!g.tickDueUs());
   // A host that stops asking half-way: the reconnects come by the deadlines alone, and the deadlines end.
   connect();
   controlNoData(h, g, setupBytes(0x00, 5, 6, 0, 0));

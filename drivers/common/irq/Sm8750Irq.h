@@ -198,6 +198,9 @@ constexpr MissGuard missGuard(uint32_t limit) { return MissGuard{limit, 0, 0, fa
 // parks it for good.
 constexpr uint32_t kLongestWaitMs = 60000;
 
+// Callers with a hard deadline opt out of the normal timer coalescing window.
+constexpr uint32_t waitLeewayMs(uint32_t ms, bool strict) { return !strict && ms >= 20 ? ms / 8 : 0; }
+
 // The earliest of a loop's deadlines, in ms of any clock (0: none).
 struct Earliest {
   uint64_t at;
@@ -309,13 +312,13 @@ inline void kick(volatile uint32_t *gen)   // any context, also primary interrup
   thread_wakeup_prim((event_t)(uintptr_t)gen, FALSE, THREAD_AWAKENED);
 }
 // True: woken (the generation is not `seen` any more); false: the timeout ended.
-inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms)
+inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms, bool strict = false)
 {
   if (generation(gen) != seen) return true;
-  const uint32_t leeway = ms >= 20 ? ms / 8 : 0;
-  assert_wait_timeout_with_leeway((event_t)(uintptr_t)gen, THREAD_UNINT,
-                                  leeway ? TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY : TIMEOUT_URGENCY_SYS_NORMAL, ms ? ms : 1,
-                                  leeway, NSEC_PER_MSEC);
+  const uint32_t leeway = waitLeewayMs(ms, strict);
+  const uint32_t urgency = strict ? TIMEOUT_URGENCY_SYS_CRITICAL : TIMEOUT_URGENCY_SYS_NORMAL;
+  assert_wait_timeout_with_leeway((event_t)(uintptr_t)gen, THREAD_UNINT, urgency | (leeway ? TIMEOUT_URGENCY_LEEWAY : 0),
+                                  ms ? ms : 1, leeway, NSEC_PER_MSEC);
   if (generation(gen) != seen) {
     clear_wait(current_thread(), THREAD_AWAKENED);
     return true;
@@ -327,7 +330,7 @@ struct Waiter {
   volatile uint32_t gen;
   uint32_t now() const { return generation(&gen); }
   void kick() { sm8750irq::kick(&gen); }
-  bool wait(uint32_t seen, uint32_t ms) { return waitFor(&gen, seen, ms); }
+  bool wait(uint32_t seen, uint32_t ms, bool strict = false) { return waitFor(&gen, seen, ms, strict); }
 };
 
 // One GIC SPI through ArmCpu. The owner's handler reports entries that found nothing to deassert (stray()); a storm of them

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The USB thread's wait between passes. The core's interrupt (SPI 133) and the producers' kicks (console and pipe writers, the
-// network queues, sleep, the hand-off, the USB-C port) end it; a timer runs only for a deadline somebody set, and as the backstop
-// while a host is on the link. With no host, or a host asleep, only the once-a-minute look every such thread takes. Portable (tests/usb_idle_host.cpp).
+// network queues, sleep, the hand-off) end it. Timers cover gadget deadlines, the live host backstop and USB-C role sampling.
+// Portable (tests/usb_idle_host.cpp).
 #pragma once
 #include <stdint.h>
 
@@ -19,6 +19,21 @@ constexpr bool linkAsleep(uint32_t state) { return state == 3 || state == 4 || s
 constexpr bool needsBackstop(bool hostThere, uint32_t linkState, bool lineLive)
 {
   return !lineLive || (hostThere && !linkAsleep(linkState));
+}
+
+// PianoPower publishes the role without kicking this thread. With session valid forced on,
+// unplug can leave the gadget configured in L2. Keep the wall-idle poll on both sides of entry.
+constexpr uint32_t kRolePollMs = 250;  // Sm8750Dwc3.cpp wall-idle role poll (commit 1f710afd)
+struct UsbWait {
+  uint32_t ms;
+  bool strict;
+};
+
+constexpr UsbWait usbWait(uint32_t period, bool enabled, bool idle, bool configured, uint32_t linkState, bool lineLive)
+{
+  // Without SPI 133 even an active host must be polled. Timer leeway would add 31 ms to each full wait.
+  const bool poll = !lineLive || (enabled && (idle || !configured || linkAsleep(linkState)));
+  return {poll && period > kRolePollMs ? kRolePollMs : period, poll};
 }
 
 // The core interrupt's primary handler: events pending (GEVNTCOUNT) with the interrupt unmasked -> mask it (GEVNTSIZ bit 31: the

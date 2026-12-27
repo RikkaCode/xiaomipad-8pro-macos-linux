@@ -30,6 +30,7 @@
 #pragma once
 #include "Dwc3Regs.h"
 #include "UsbDescriptors.h"
+#include "UsbIdle.h"
 #include "Ncm.h"
 #include "TxFifoPlan.h"
 
@@ -84,9 +85,9 @@ public:
 
   static constexpr uint8_t kRoleUnknown = 0, kRoleEmpty = 1, kRoleWallCharger = 2, kRoleTypec3Charger = 3,
                                    kRoleDataHost = 4, kRoleNonPdSink = 5, kRoleOther = 6;
-  // Local debounce (drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp followPort, live dmesg ~0.3 ms UCSI refresh blip):
-  // wait 500 ms of continuous fresh empty status before dropping RUN_STOP so PC/COM7 never disconnects on glitches.
-  static constexpr uint64_t kEmptyDebounceUs = 500000;
+  // Reuse the 500 ms empty-port debounce (commit 1f710afd) for a newly attached C-to-C host to enumerate.
+  // Time spent empty says nothing about the partner that just attached.
+  static constexpr uint64_t kWallDebounceUs = 500000;
   static constexpr uint64_t kNonPdExitDebounceUs = 1000000; // ignore <1 s BC1.2-pending glitches on wall chargers
 
   void setWallIdleEnabled(bool on) { wallIdleEnabled_ = on; }
@@ -112,8 +113,8 @@ public:
     setupPending = false;
     overrideCleared = false;   // the takeover sets the override after this
     wallIdle_ = false;
-    hostSeen_ = false;
-    emptySinceUs_ = 0;
+    forgetHost();
+    wallSinceUs_ = 0;
     nonPdSinceUs_ = 0;
     wallIdleEntries_ = 0;
     wallIdleExits_ = 0;
@@ -175,7 +176,7 @@ public:
     using namespace dwc3;
     wedged_ = false;   // after a core soft reset (the takeover, recover()): no command of before is active any more
     wallIdle_ = false;
-    emptySinceUs_ = 0;
+    wallSinceUs_ = 0;
     uint8_t *m = h->dma();
     for (uint32_t i = 0; i < Layout::kEventBytes; ++i) m[Layout::kEvents + i] = 0;
     const uint64_t ring = h->dmaPhys() + Layout::kEvents;
@@ -208,7 +209,7 @@ public:
     pendNetAlt = false;
     phase = kIdle;
     setupPending = false;
-    hostSeen_ = false;
+    forgetHost();
     noProgress = 0;
     resyncNotes = 0;
     ep0Mps = 64;
@@ -376,10 +377,15 @@ public:
   // When tick() has something to do by the clock alone (nowUs()'s time, 0: never): everything else follows an event.
   uint64_t tickDueUs() const
   {
-    if (wallIdle_ || !hostThere() || wedged_) return 0;
-    if (ep0Active()) return ep0Since + 1000001;
+    if (wallIdle_ || wedged_) return 0;
     uint64_t due = 0;
     const auto earliest = [&due](uint64_t t) { if (!due || t < due) due = t; };
+    if (wallIdleEnabled_ && wallSinceUs_ && !wallAwaitingRole_) earliest(wallSinceUs_ + kWallDebounceUs);
+    if (!hostThere()) return due;
+    if (ep0Active()) {
+      earliest(ep0Since + 1000001);
+      return due;
+    }
     if (phase == kSetup && !ep[0].busy) earliest(ep0Since + 100001);
     if (!configured() && snapshots < 30) earliest(lastSnapshot + 2000001);
     if (stats.setups && !configured() && phase == kSetup && ep[0].busy && reconnects < 3) earliest(lastSetupUs + 10000001);
@@ -410,8 +416,15 @@ public:
     uint32_t detaches = 0;
     const bool empty = h->usbcEmpty(&detaches);
     const bool detached = detaches != detachesSeen;
+    // An active link may still have the old PC's last OUT and L2 queued.
+    // Once L2 was dispatched, consume the detach before a queued resume.
+    if (wallIdleEnabled_ && detached && !linkAsleep(stats.linkState) && (h->rd(dwc3::GEVNTCOUNT) & 0xffffu)) return;
+    // Credit enumeration or resume to this attachment only. An active
+    // link's final OUT belongs to the old PC if its configuration survived.
+    const bool newHost = host_ == Host::fresh || (host_ == Host::traffic && (!detached || !configured()));
+    if (newHost) host_ = Host::seen;
+    else if (detached) host_ = Host::none;
     if (detached) {
-      hostSeen_ = false;
       if (!wallIdleEnabled_) {
         if (h->sessionOverride(false)) {
           h->note("USB-C detach %u (UCSI): VBUS/session override cleared, reconnect budget reset", detaches);
@@ -438,29 +451,47 @@ public:
       return;
     }
     const uint8_t prevRole = lastUsbcRole_;
-    lastUsbcRole_ = role;
     const uint64_t now = h->nowUs();
+    wallAwaitingRole_ = false;
+    if (!wallIdle_ && role == kRoleUnknown && !empty && !detached && !newHost && prevRole != kRoleEmpty) {
+      // A stale refresh cannot decide a swap. Keep the last mode and its deadline,
+      // but let the role poll take over once the deadline has passed.
+      wallAwaitingRole_ = wallSinceUs_ && now >= wallSinceUs_ + kWallDebounceUs;
+      return;
+    }
+    // PianoPower publishes presence first. A confirmed empty port supersedes the
+    // previous partner. An old empty or DFP sample cannot identify a new partner.
+    if (empty && role != kRoleUnknown) role = kRoleEmpty;
+    else if (role == kRoleEmpty || (role == kRoleDataHost && detached)) role = kRoleUnknown;
+    lastUsbcRole_ = role;
     if (!wallIdle_) {
       nonPdSinceUs_ = 0;
-      if (role == kRoleEmpty) {
-        if (!emptySinceUs_) emptySinceUs_ = now ? now : 1;
-        else if (now >= emptySinceUs_ && now - emptySinceUs_ >= kEmptyDebounceUs)
-          enterWallIdle("USB-C empty (debounced)");
+      if (newHost) return;   // bus traffic takes priority over the role classification
+      if (role == kRoleDataHost && configured()) host_ = Host::seen;
+      const bool charger = role == kRoleWallCharger || role == kRoleTypec3Charger;
+      // An unconfigured DFP can be swapped for a charger. Debounce the swap
+      // without forgetting a recent reset if the role bounces back to DFP.
+      const bool swap = charger && !configured() && !ep0Active() && (prevRole == kRoleDataHost || wallSinceUs_);
+      // A forced session can retain the old configuration in suspend after UCSI detach.
+      const bool noHost = charger && host_ == Host::none && (!configured() || linkAsleep(dwc3::dstsLinkState(h->rd(dwc3::DSTS))));
+      const bool directPd = prevRole == kRoleDataHost || (prevRole == kRoleUnknown && !detachesSeen);
+      if (role == kRoleWallCharger && noHost && directPd && !configured() && !detached) {
+        enterWallIdle("PD wall charger (no DFP/debug partner)");
+      } else if (role == kRoleEmpty || noHost || swap) {
+        if (!wallSinceUs_ || detached || prevRole != role) wallSinceUs_ = now ? now : 1;
+        else if (now >= wallSinceUs_ && now - wallSinceUs_ >= kWallDebounceUs)
+          enterWallIdle(role == kRoleEmpty ? "USB-C empty (debounced)" :
+                        role == kRoleTypec3Charger ? "Type-C 3.0A charger (debounced)" : "PD wall charger (debounced)");
       } else {
-        emptySinceUs_ = 0;
-        if (prevRole == kRoleDataHost && role == kRoleWallCharger && !configured()) {
-          hostSeen_ = false;
-        }
-        if (role == kRoleWallCharger && !hostSeen_ && !configured()) {
-          enterWallIdle("PD wall charger (no DFP/debug partner)");
-        } else if ((role == kRoleDataHost || role == kRoleNonPdSink) && overrideCleared && h->sessionOverride(true)) {
+        wallSinceUs_ = 0;
+        if ((role == kRoleDataHost || role == kRoleNonPdSink) && overrideCleared && h->sessionOverride(true)) {
           h->note("USB-C port in use (UCSI role %u): VBUS/session override set", role);
           overrideCleared = false;
         }
       }
       return;
     }
-    emptySinceUs_ = 0;
+    wallSinceUs_ = 0;
     if (role == kRoleDataHost) {
       nonPdSinceUs_ = 0;
       exitWallIdle("PC/DFP/SDP/CDP attached");
@@ -493,8 +524,8 @@ public:
     if (h->sessionOverride(false)) overrideCleared = true;
     wallIdle_ = true;
     lastUsbcRole_ = role;
-    hostSeen_ = false;
-    emptySinceUs_ = 0;
+    forgetHost();
+    wallSinceUs_ = 0;
     nonPdSinceUs_ = 0;
     ++wallIdleEntries_;
     h->note("wall-idle hold %u (%s, role=%u): DCTL %08x DSTS %08x, override %s",
@@ -507,15 +538,20 @@ public:
     using namespace dwc3;
     if (wallIdle_ || wedged_ || !deviceRole()) return;
     wakePhy();
+    // Close device event production before the final check. Leave a late RESET or
+    // SETUP on the ring for poll() with the original enables and endpoints intact.
+    const uint32_t enabled = h->rd(DEVTEN);
     h->wr(DEVTEN, 0);
-    drainEvents();
+    if (h->rd(GEVNTCOUNT) & 0xffffu) {
+      h->wr(DEVTEN, enabled);
+      return;
+    }
     busReset(false);
     const bool halted = halt(100);
     if (h->sessionOverride(false)) overrideCleared = true;
     wallIdle_ = true;
     ++wallIdleEntries_;
-    hostSeen_ = false;
-    emptySinceUs_ = 0;
+    wallSinceUs_ = 0;
     nonPdSinceUs_ = 0;
     h->note("wall-idle enter %u (%s): DCTL %08x DSTS %08x (%s), override %s",
             wallIdleEntries_, why, h->rd(DCTL), h->rd(DSTS), halted ? "halted" : "halt-timeout",
@@ -674,8 +710,12 @@ private:
   bool overrideCleared = false;       // followPort() cleared the override (a takeover sets it)
   bool wallIdleEnabled_ = false;      // opt-in (Sm8750Dwc3 enables by default unless sm8750-dwc3-wall-idle=0)
   bool wallIdle_ = false;             // RUN_STOP=0 and session override cleared for wall charger / empty port
-  bool hostSeen_ = false;             // a USB host reset/connected since the last disconnect/detach
-  uint64_t emptySinceUs_ = 0;         // start of continuous kRoleEmpty window for debounce
+  // Seen belongs to detachesSeen. Fresh enumeration or resume survives
+  // a suspend until the next presence sample, unlike ordinary traffic.
+  enum class Host : uint8_t { none, seen, traffic, fresh };
+  Host host_ = Host::none;
+  bool wallAwaitingRole_ = false;     // debounce expired while the partner classification was stale
+  uint64_t wallSinceUs_ = 0;          // start of the current empty or charger role
   uint64_t nonPdSinceUs_ = 0;         // start of continuous kRoleNonPdSink window before exiting wall-idle
   uint32_t wallIdleEntries_ = 0, wallIdleExits_ = 0;
   uint8_t lastUsbcRole_ = kRoleUnknown;
@@ -857,7 +897,7 @@ private:
       if (lineState[p]) { lineState[p] = 0; h->lineState(p, 0); }
     phase = kIdle;
     setupPending = false;
-    hostSeen_ = false;
+    forgetHost();
     noProgress = 0;
   }
 
@@ -912,6 +952,30 @@ private:
     if (type == EPT_XFER_COMPLETE) bulkComplete(phys);
   }
 
+  void forgetHost()
+  {
+    host_ = Host::none;
+    stats.linkState = 0;
+  }
+
+  // A new enumeration need not report U0 separately. The last link change
+  // can still describe the previous PC, even when the new link is active.
+  uint32_t beginEnumeration()
+  {
+    const uint32_t dsts = h->rd(dwc3::DSTS);
+    stats.linkState = uint8_t(dwc3::dstsLinkState(dsts));
+    host_ = Host::fresh;
+    wallSinceUs_ = 0;
+    return dsts;
+  }
+
+  void observeHost()
+  {
+    if (linkAsleep(stats.linkState)) host_ = Host::fresh;
+    else if (host_ != Host::fresh) host_ = Host::traffic;
+    wallSinceUs_ = 0;
+  }
+
   void deviceEvent(uint32_t e)
   {
     using namespace dwc3;
@@ -919,20 +983,19 @@ private:
     switch (devEventType(e)) {
     case DEVT_DISCONNECT:
       ++stats.disconnects;
-      hostSeen_ = false;
       h->note("disconnect");
       busReset(false);
       break;
-    case DEVT_RESET:
+    case DEVT_RESET: {
       ++stats.resets;
-      hostSeen_ = true;
-      h->note("bus reset (DSTS %08x)", h->rd(DSTS));
+      const uint32_t dsts = beginEnumeration();
+      h->note("bus reset (DSTS %08x)", dsts);
       busReset(true);
       break;
+    }
     case DEVT_CONNECT_DONE: {
       ++stats.connects;
-      hostSeen_ = true;
-      const uint32_t speed = h->rd(DSTS) & DSTS_CONNECTSPD_MASK;
+      const uint32_t speed = beginEnumeration() & DSTS_CONNECTSPD_MASK;
       stats.speed = uint8_t(speed);
       highSpeed = speed == SPEED_HS;
       ep0Mps = speed == SPEED_SS ? 512 : 64;
@@ -942,9 +1005,18 @@ private:
       if (!ep[0].busy && !ep[1].busy) armSetup();
       break;
     }
-    case DEVT_LINK_CHANGE:
+    case DEVT_LINK_CHANGE: {
       ++stats.linkChanges;
-      stats.linkState = uint8_t(devEventInfo(e) & 0xf);
+      const uint8_t next = uint8_t(devEventInfo(e) & 0xf);
+      // Observe L2 -> U0 against the previous event, even across role samples.
+      // A later L2 can retire pre-suspend traffic only.
+      if (!linkAsleep(next)) observeHost();
+      else if (host_ == Host::traffic) host_ = Host::seen;
+      stats.linkState = next;
+      break;
+    }
+    case DEVT_WAKEUP:
+      observeHost();
       break;
     case DEVT_ERRATIC:
       ++stats.erratic;
@@ -996,6 +1068,7 @@ private:
       if (lineState[p]) { lineState[p] = 0; h->lineState(p, 0); }
     noProgress = 0;
     if (!rearm) {
+      forgetHost();
       phase = kIdle;
       setupPending = false;
     }
@@ -1007,6 +1080,7 @@ private:
     if (type == EPT_XFER_COMPLETE) {
       volatile uint32_t *t = trb(phys);
       if (!ep[phys].busy || (t[3] & TRB_HWO)) { ++stats.stale; return; }
+      observeHost();
       ep[phys].busy = false;
       ep0Since = h->nowUs();
       const uint32_t residual = trbResidual(t[2]), trbsts = trbStatus(t[2]);
@@ -1514,6 +1588,7 @@ private:
     volatile uint32_t *t = trb(phys);
     EpState &e = ep[phys];
     if (!e.busy || (t[3] & dwc3::TRB_HWO)) { ++stats.stale; return; }
+    observeHost();
     e.busy = false;
     if (phys >= kNetNotifyPhys) {   // the network function (notifications and the NTB IN need nothing more)
       if (phys == kNetOutPhys) {

@@ -135,7 +135,7 @@ struct Args {
   uint32_t coldWait;  // sm8750-usb-cold-wait=S: no bus reset this long after RUN_STOP: a cold start (default 15, 0: no link watch)
   uint32_t wedgeSim;  // sm8750-usb-wedge-sim=N: the test hook of the controller recovery: 5 s after wake N the gadget is marked wedged
                       // as a timed-out endpoint command would mark it (USB-WEDGE.md; default 0, never in the daily arguments)
-  uint32_t wallIdle;  // sm8750-dwc3-wall-idle: 1 (default) release DCTL.RUN_STOP and session override on PD wall chargers / empty port
+  uint32_t wallIdle;  // sm8750-dwc3-wall-idle: 1 (default) release DCTL.RUN_STOP and session override on wall chargers / empty port
 };
 Args gArgs;
 IOService *gSelf;
@@ -2354,7 +2354,7 @@ void usbThread(void *prepared, wait_result_t)
   gIrqMode = gArgs.irq && attachCoreInterrupt();
   if (!gArgs.idle) gHal.note("wait: 1 ms after every quiet pass (sm8750-usb-idle=0, the old loop)");
   else if (!gIrqMode)
-    gHal.note("wait: backstop %u ms%s", kBackstopMs, gArgs.irq ? "" : "; sm8750-usb-irq=1 for the core's interrupt");
+    gHal.note("wait: backstop %u ms%s", kRolePollMs, gArgs.irq ? "" : "; sm8750-usb-irq=1 for the core's interrupt");
   uint64_t lastReport = nowNs();
   sm8750irq::WakeStats wakes = sm8750irq::wakeStats(sm8750irq::wakeLogMs());
   for (;;) {
@@ -2418,12 +2418,12 @@ void usbThread(void *prepared, wait_result_t)
         continue;
       }
     }
-    uint32_t usbcRole = sm8750usbc::UsbcRole::kUnknown;
-    sm8750usbc::UsbcRole::read(&usbcRole);
     const bool wasWallIdle = gGadget.wallIdle();
     const unsigned events = gGadget.poll();
     const bool moved = logPump();
     gGadget.pump();
+    uint32_t usbcRole = sm8750usbc::UsbcRole::kUnknown;
+    sm8750usbc::UsbcRole::read(&usbcRole);
     gGadget.tick(uint8_t(usbcRole));
     const bool nowWallIdle = gGadget.wallIdle();
     if (Gadget<KernelHal>::shouldUnmaskIrqOnExit(wasWallIdle, nowWallIdle, gIrqMode))
@@ -2501,18 +2501,17 @@ void usbThread(void *prepared, wait_result_t)
     sm8750irq::Earliest due{};
     if (needsBackstop(gGadget.hostThere(), linkState, lineLive)) due.add(now + kBackstopMs);
     if (moved) due.add(now + 1);
-    if (const uint64_t tick = gGadget.tickDueUs()) due.add(tick / 1000 + 1);
+    if (const uint64_t tick = gGadget.tickDueUs()) due.add((tick + 999) / 1000);
     if (gWatch.armed && !gGadget.wallIdle()) due.add(gWatch.dueMs());
     due.add(gWedgeSimAtMs);
     if (__atomic_load_n(&gColdAsk, __ATOMIC_ACQUIRE)) due.add(gColdAskAtMs);
-    uint32_t period = due.waitMs(now);
-    if (gGadget.wallIdle() && period > 250) period = 250;
+    const UsbWait wait = usbWait(due.waitMs(now), gArgs.wallIdle, nowWallIdle, configured, linkState, lineLive);
     if (gIrqMode && !gGadget.wallIdle()) {   // unmask: events already pending raise the line at once
       gHal.wr(dwc3::GEVNTSIZ, Layout::kEventBytes);
       gHal.barrier();
     }
     const uint32_t taken = __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE);
-    const bool woke = gWake.wait(seen, period);
+    const bool woke = gWake.wait(seen, wait.ms, wait.strict);
     const bool byIrq = __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE) != taken;
     wakes.count(byIrq ? sm8750irq::Woke::irq : woke ? sm8750irq::Woke::kick : sm8750irq::Woke::timeout);
     if (gIrqMode) {
