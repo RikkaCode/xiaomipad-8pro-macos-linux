@@ -55,6 +55,9 @@ enum : uint8_t { kIdMouse = 0x02, kIdKeyboard = 0x05, kIdConsumer = 0x06, kIdTou
 constexpr unsigned kKeyboardBytes = 9, kConsumerBytes = 3, kMouseBytes = 8, kTouchpadBytes = 27, kFingers = 3;
 constexpr unsigned kTouchXMax = 3199, kTouchYMax = 2135;
 
+// An event dispatched during an I2C read can be newer than the poll's timestamp.
+inline uint64_t elapsedMs(uint64_t now, uint64_t since) { return now > since ? now - since : 0; }
+
 inline uint8_t sum8(const uint8_t *p, unsigned n)
 {
   uint8_t s = 0;
@@ -996,7 +999,7 @@ class Pointer {
       pressed_ = pressing_ || second_;
       tapDisqualified_ = restoredThumb;
       swipeDone_ = false;
-      ignored_ = cfg_.typingMs && typed_ && ms - lastKeyMs_ < cfg_.typingMs;
+      ignored_ = cfg_.typingMs && typed_ && elapsedMs(ms, lastKeyMs_) < cfg_.typingMs;
       claimedTouch_ = false;
       g_ = Gesture();
       g_.x0 = x;
@@ -1218,11 +1221,11 @@ class Pointer {
   }
   uint8_t finishTouch(uint64_t ms, bool buttonsDown)
   {
-    const uint64_t duration = ms - downMs_;
+    const uint64_t duration = elapsedMs(ms, downMs_);
     const uint32_t travel = maxFingerTravel_ > centroidTravel_ ? maxFingerTravel_ : centroidTravel_;
     g_.travel = (uint64_t(travel) + kYDen / 2) / kYDen;
     bool tapped = most_ <= 3 && cfg_.tap && !buttonsDown && !pressed_ && !ignored_ && !tapDisqualified_ && !g_.scrolls &&
-                  duration <= cfg_.tapMs && g_.travel <= cfg_.tapTravel;
+                  ms >= downMs_ && duration <= cfg_.tapMs && g_.travel <= cfg_.tapTravel;
     if (tapped && cfg_.tapVeto && cfg_.tapVeto(cfg_.tapVetoContext, uint32_t(duration))) {
       tapped = false;
       g_.vetoed = true;
@@ -1308,33 +1311,32 @@ class Pointer {
 
 // ------------------------------------------------------------------------------------------------- the cover's backlight
 // The keyboard backlight (command 0x23, 0..100; Linux's nanosic::kbd_backlight): the level set at boot (piano-keyboard-backlight,
-// default 0: off, as the cover is left without the boot argument), the keyboard-brightness keys if the cover sends them (consumer
-// 0x79 up, 0x7a down, 0x7c toggle: 10 per step; they still go to macOS), and an optional idle timeout (off after idleMs without a
-// key or a touch, back at the next one). Each call returns the value to send, or -1 for nothing. A level over 100 is never sent.
+// default 50), the keyboard-brightness keys (consumer 0x79 up, 0x7a down, 0x7c toggle, 10 per step) and the idle timeout
+// (default 30 s without a key or touch). Each event returns the value to send, or -1 for nothing. Only successful writes
+// count as shown, including the backlight command in the attach sequence.
 class Backlight {
  public:
   void configure(uint32_t level, uint32_t idleMs)
   {
     level_ = level;
     idleMs_ = idleMs;
-    shown_ = -1;
+    detach();
   }
   int attach(uint64_t ms)
   {
     lastInputMs_ = ms;
-    if (level_ > 100) return -1;
-    return show(int(level_));
+    // Replay after power-on without discarding a write confirmed during the frame drain.
+    return request(level_, true);
   }
   int input(uint64_t ms)
   {
     lastInputMs_ = ms;
-    if (level_ > 100 || shown_ != 0 || !level_) return -1;
-    return show(int(level_));   // back from the idle off
+    return request(level_);   // back from idle, or a previous write failed
   }
   int tick(uint64_t ms)
   {
-    if (!idleMs_ || level_ > 100 || !level_ || shown_ <= 0 || ms - lastInputMs_ < idleMs_) return -1;
-    return show(0);
+    if (!idleMs_ || shown_ < 0 || elapsedMs(ms, lastInputMs_) < idleMs_) return -1;
+    return request(0);
   }
   int consumer(uint16_t usage, uint64_t ms)
   {
@@ -1345,20 +1347,32 @@ class Backlight {
     else if (usage == 0x7c) { if (level) { toggled_ = level; level = 0; } else level = toggled_ ? toggled_ : 50; }
     else return -1;
     level_ = level;
-    return show(int(level));
+    return request(level_);
   }
-  void detach() { shown_ = -1; }
+  void noteSent(uint8_t value)
+  {
+    shown_ = value;
+    attemptsLeft_ = 0;
+  }
+  void detach() { shown_ = target_ = -1; }
   uint32_t level() const { return level_; }
 
  private:
-  int show(int v)
+  int request(uint32_t value, bool replay = false)
   {
-    if (v == shown_) return -1;
-    shown_ = v;
-    return v;
+    if (value > 100) return -1;
+    if (replay || target_ != int(value)) {
+      target_ = int(value);
+      // One write and one retry on the next event. Persistent NACKs must not cost a write per poll or touch.
+      attemptsLeft_ = replay || target_ != shown_ ? 2 : 0;
+    }
+    if (!attemptsLeft_) return -1;
+    --attemptsLeft_;
+    return target_;
   }
   uint32_t level_ = 0, idleMs_ = 0, toggled_ = 0;
-  int shown_ = -1;
+  int shown_ = -1, target_ = -1;
+  unsigned attemptsLeft_ = 0;
   uint64_t lastInputMs_ = 0;
 };
 
@@ -1394,15 +1408,16 @@ class PollPlan {
   };
   void configure(const PollConfig &c) { cfg_ = c; }
   const PollConfig &config() const { return cfg_; }
-  // A frame with reports, or a latched edge.
-  void activity(uint64_t now)
+  // The wake and the frame drain share a read baseline. An older sample cannot shorten the active interval.
+  uint64_t activity(uint64_t now)
   {
-    last_ = now;
+    if (now > last_) last_ = now;
     seen_ = true;
+    return last_;
   }
   PollMode mode(uint64_t now, bool attached, bool closed) const
   {
-    if (seen_ && now - last_ < cfg_.holdMs) return PollMode::active;
+    if (seen_ && elapsedMs(now, last_) < cfg_.holdMs) return PollMode::active;
     return !attached || closed ? PollMode::slow : PollMode::idle;
   }
   uint32_t sleepMs(PollMode m) const { return m == PollMode::active ? cfg_.activeMs : m == PollMode::idle ? cfg_.idleMs : cfg_.slowMs; }
@@ -1432,8 +1447,9 @@ class PollPlan {
     }
     ++wakes_;
     ++inMode_[unsigned(m)];
-    if (now - windowStart_ >= 60000) {
-      minute_ = {wakes_, {inMode_[0], inMode_[1], inMode_[2]}, uint32_t(now - windowStart_)};
+    const uint64_t elapsed = elapsedMs(now, windowStart_);
+    if (elapsed >= 60000) {
+      minute_ = {wakes_, {inMode_[0], inMode_[1], inMode_[2]}, uint32_t(elapsed)};
       ready_ = true;
       windowStart_ = now;
       wakes_ = 0;

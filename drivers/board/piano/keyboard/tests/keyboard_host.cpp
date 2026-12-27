@@ -1146,6 +1146,18 @@ static void testTapsAndTyping()
   n.touch(tp, 0, out);
   touchpad(tp, 0, {});
   CHECK(n.touch(tp, 90, out) == 0 && n.taps() == 0);
+  // Stale reports neither bypass the typing guard nor turn a reversed interval into a tap.
+  Pointer stale;
+  stale.keyTyped(500);
+  touchpad(tp, 0, {{kTouch, 1, 1000, 1000}});
+  stale.touch(tp, 499, out);
+  touchpad(tp, 0, {});
+  Gesture ended;
+  CHECK(stale.touch(tp, 510, out) == 0 && stale.takeGesture(&ended) && ended.typing);
+  touchpad(tp, 0, {{kTouch, 1, 1000, 1000}});
+  stale.touch(tp, 900, out);
+  touchpad(tp, 0, {});
+  CHECK(stale.touch(tp, 899, out) == 0 && stale.takeGesture(&ended) && ended.ms == 0 && !ended.tap);
   // A key at 1000 ms: a touch at 1100 moves nothing and taps nothing; its press still clicks; one at 1400 moves.
   p.keyTyped(1000);
   touchpad(tp, 0, {{kTouch, 2, 1000, 1000}});
@@ -1287,24 +1299,151 @@ static void testRestingThumb()
 // The cover's backlight.
 static void testBacklight()
 {
+  auto sent = [](Backlight &light, int value) {
+    if (value >= 0) light.noteSent(uint8_t(value));
+    return value;
+  };
   Backlight b;
-  b.configure(0, 0);                       // the default: off, sent on attach
-  CHECK(b.attach(0) == 0 && b.input(10) == -1 && b.tick(100000) == -1);
-  CHECK(b.consumer(0x79, 20) == 10 && b.consumer(0x79, 30) == 20);
-  for (unsigned i = 0; i < 12; ++i) b.consumer(0x79, 40);
-  CHECK(b.level() == 100 && b.consumer(0x79, 50) == -1 && b.consumer(0x7a, 60) == 90);
-  CHECK(b.consumer(0x7c, 70) == 0 && b.consumer(0x7c, 80) == 90 && b.consumer(0xe9, 90) == -1);
+  b.configure(0, 0);
+  CHECK(sent(b, b.attach(0)) == 0 && b.input(10) == -1 && b.tick(100000) == -1);
+  CHECK(sent(b, b.consumer(0x79, 20)) == 10 && sent(b, b.consumer(0x79, 30)) == 20);
+  for (unsigned i = 0; i < 12; ++i) sent(b, b.consumer(0x79, 40));
+  CHECK(b.level() == 100 && b.consumer(0x79, 50) == -1 && sent(b, b.consumer(0x7a, 60)) == 90);
+  CHECK(sent(b, b.consumer(0x7c, 70)) == 0 && sent(b, b.consumer(0x7c, 80)) == 90 && b.consumer(0xe9, 90) == -1);
   Backlight idle;
   idle.configure(50, 5000);
-  CHECK(idle.attach(1000) == 50 && idle.tick(3000) == -1 && idle.tick(6000) == 0 && idle.tick(7000) == -1);
-  CHECK(idle.input(8000) == 50 && idle.input(8100) == -1 && idle.tick(12000) == -1 && idle.tick(13100) == 0);
+  CHECK(sent(idle, idle.attach(1000)) == 50 && idle.tick(3000) == -1);
+  CHECK(sent(idle, idle.tick(6000)) == 0 && idle.tick(7000) == -1);
+  CHECK(sent(idle, idle.input(8000)) == 50 && idle.input(8100) == -1);
+  CHECK(idle.tick(12000) == -1 && sent(idle, idle.tick(13100)) == 0);
   idle.detach();
   CHECK(idle.attach(20000) == 50);
+  // No noteSent on a failed attach, brightness change, idle off or wake.
+  CHECK(sent(idle, idle.input(20001)) == 50 && idle.input(20002) == -1);
+  CHECK(idle.consumer(0x79, 20003) == 60 && sent(idle, idle.input(20004)) == 60);
+  CHECK(idle.tick(25004) == 0 && sent(idle, idle.tick(25005)) == 0);
+  CHECK(idle.input(25006) == 60 && sent(idle, idle.input(25007)) == 60 && idle.input(25008) == -1);
   Backlight never;
   never.configure(101, 1000);
   CHECK(never.attach(0) == -1 && never.tick(5000) == -1 && never.input(6000) == -1);
   Command c[kMaxAttachCommands];
   CHECK(attachCommands(false, 1, 0, c) == 5 && c[4].cmd == kCmdBacklight && c[4].value == 0);
+}
+
+// A frame arrives after idle. The poll timestamp predates the key by one I2C read.
+static void testBacklightPoll()
+{
+  gT = Target();
+  BitI2c bus;
+  bus.configure({nullptr, tSda, tScl, tReadSda, tReadScl, tDelay}, 2, 20000);
+  Backlight b;
+  b.configure(50, 30000);
+  auto send = [&](int value) {
+    if (value < 0) return;
+    uint8_t wire[kCommandWire];
+    command(wire, kCmdBacklight, uint8_t(value));
+    const I2c result = bus.write(kAddress, wire, kCommandWire);
+    CHECK(result == I2c::ok);
+    if (result == I2c::ok) b.noteSent(uint8_t(value));
+  };
+  send(b.attach(0));
+  send(b.tick(30000));
+  CHECK(gT.writes.size() == 2 && gT.writes[0][9] == 50 && gT.writes[1][9] == 0);
+
+  const uint64_t poll = 40000;
+  uint8_t frame[kFrameBytes];
+  pack(frame, 1, {keys(0, {0x04})});
+  gT.readData.assign(frame, frame + kFrameBytes);
+  const uint8_t reg = kRegRuntime;
+  uint8_t data[kFrameBytes] = {};
+  CHECK(bus.writeRead(kAddress, &reg, 1, data, kFrameBytes) == I2c::ok);
+  const uint64_t input = poll + 3;
+  Report reports[24];
+  unsigned count = 0;
+  CHECK(unpackFrame(data, reports, 24, &count) == Frame::reports && count == 1);
+  if (count && reports[0].id == kIdKeyboard) send(b.input(input));
+  CHECK(gT.writes.size() == 4 && gT.writes.back()[7] == kCmdBacklight && gT.writes.back()[9] == 50);
+  CHECK(b.tick(poll) == -1 && b.tick(0) == -1);
+  send(b.tick(input));
+  send(b.tick(input + 29999));
+  CHECK(gT.writes.size() == 4);
+  send(b.tick(input + 30000));
+  CHECK(b.tick(input + 30001) == -1);
+  CHECK(gT.writes.size() == 5 && gT.writes.back()[7] == kCmdBacklight && gT.writes.back()[9] == 0);
+}
+
+static void testBacklightNacks()
+{
+  gT = Target();
+  BitI2c bus;
+  bus.configure({nullptr, tSda, tScl, tReadSda, tReadScl, tDelay}, 2, 20000);
+  unsigned writes = 0;
+  auto nack = [&](int value, int expected) {
+    if (value < 0) return;
+    CHECK(value == expected);
+    uint8_t wire[kCommandWire];
+    command(wire, kCmdBacklight, uint8_t(value));
+    CHECK(bus.write(0x4d, wire, kCommandWire) == I2c::nackAddress);
+    ++writes;
+  };
+
+  Backlight light;
+  light.configure(50, 30000);
+  CHECK(light.attach(0) == 50);
+  light.noteSent(50);
+  for (unsigned i = 0; i < 100; ++i) nack(light.tick(30000 + i * 30), 0);
+  CHECK(writes == 2);
+  CHECK(light.input(34000) == -1);   // the last confirmed level is still 50
+  CHECK(light.tick(64000) == 0);
+  light.noteSent(0);
+
+  writes = 0;
+  for (unsigned i = 0; i < 100; ++i) nack(light.input(65000 + i * 30), 50);
+  CHECK(writes == 2);
+  // A brightness key changes the target. A single failed write can recover.
+  nack(light.consumer(0x79, 68000), 60);
+  CHECK(writes == 3 && light.input(68001) == 60);
+  light.noteSent(60);
+  CHECK(light.input(68002) == -1);
+  light.detach();
+  writes = 0;
+  nack(light.attach(70000), 60);
+  for (unsigned i = 0; i < 100; ++i) nack(light.input(70001 + i), 60);
+  CHECK(writes == 2 && light.attach(71000) == 60);
+  light.noteSent(60);
+  // A power-on replay can fail even when the previous session showed the same level.
+  nack(light.attach(72000), 60);
+  CHECK(writes == 3 && light.input(72001) == 60);
+  light.noteSent(60);
+  CHECK(light.input(72002) == -1);
+}
+
+static void testBacklightUnblank()
+{
+  Backlight light;
+  light.configure(50, 30000);
+  CHECK(light.attach(0) == 50);
+  light.noteSent(50);
+  CHECK(light.tick(30000) == 0);
+  light.noteSent(0);
+
+  // A waking key lights the cover during the drain. The subsequent attach replay fails.
+  CHECK(light.input(40003) == 50);
+  light.noteSent(50);
+  CHECK(light.attach(40006) == 50);
+  CHECK(light.tick(70005) == -1 && light.tick(70006) == 0);
+  light.noteSent(0);
+  CHECK(light.tick(340006) == -1);
+
+  // A wake snapshot taken before the drain must not shorten the active interval.
+  PollPlan poll;
+  const uint64_t wake = 40000, drained = wake + 6, resumed = drained + 3;
+  poll.activity(drained);
+  CHECK(poll.activity(wake) == drained);
+  const uint64_t lastRead = poll.activity(resumed);
+  CHECK(lastRead == resumed);
+  CHECK(poll.mode(resumed + 1999, true, false) == PollMode::active);
+  CHECK(poll.mode(resumed + 2000, true, false) == PollMode::idle);
 }
 
 // The poll plan: fast while frames flow, then idle, slow when detached or closed; a minute's wakeups.
@@ -1425,6 +1564,7 @@ static void testPollPlan()
   CHECK(p.mode(0, true, false) == PollMode::idle && p.mode(0, false, false) == PollMode::slow && p.mode(0, true, true) == PollMode::slow);
   // A frame: 4 ms for 2 s whatever the cover's state (an attach message arrives detached), then back.
   p.activity(10000);
+  CHECK(p.mode(9999, true, false) == PollMode::active);
   CHECK(p.mode(10000, true, false) == PollMode::active && p.mode(11999, false, true) == PollMode::active);
   CHECK(p.mode(12000, true, false) == PollMode::idle && p.mode(12000, false, false) == PollMode::slow);
   CHECK(p.sleepMs(PollMode::active) == 4 && p.sleepMs(PollMode::idle) == 30 && p.sleepMs(PollMode::slow) == 200);
@@ -1449,6 +1589,8 @@ static void testPollPlan()
   }
   CHECK(m.ms >= 60000 && m.wakes == wakes && m.inMode[0] + m.inMode[1] + m.inMode[2] == m.wakes && !q.takeMinute(&m));
   CHECK(m.inMode[0] > 2900 && m.inMode[0] < 3100 && m.inMode[1] > 1550 && m.inMode[1] < 1700 && m.inMode[2] == 0);
+  q.wake(1, PollMode::idle);
+  CHECK(!q.takeMinute(&m));
   // Detached for a minute: 300 wakeups.
   PollPlan r;
   for (t = 0, got = false; !got; t += r.sleepMs(r.mode(t, false, false))) {
@@ -1618,6 +1760,7 @@ static void testCoverPower()
     CHECK(!c.running());
     CHECK(c.wakeRequest(false, 100) == Step::none && !c.running());
     CHECK(c.wakeRequest(true, 200) == Step::unblank && c.running() && c.earlyWakes() == 1);
+    CHECK(c.tick(199) == Step::none && c.running());
     CHECK(c.tick(200 + CoverPower::kEarlyWakeMs - 1) == Step::none && c.running());
     CHECK(c.display(1, 5000) == Step::none && c.running());   // the display came on: no blank later
     CHECK(c.tick(50000) == Step::none && c.running());
@@ -2068,6 +2211,9 @@ int main(int argc, char **argv)
   testTapsAndTyping();
   testRestingThumb();
   testBacklight();
+  testBacklightPoll();
+  testBacklightNacks();
+  testBacklightUnblank();
   testPollPlan();
   testQuietLine();
   testIrqWait();

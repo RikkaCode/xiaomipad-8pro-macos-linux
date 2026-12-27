@@ -37,7 +37,6 @@
 //   piano-keyboard-halfbit=US   I2C half-bit time (default 2 us; 1..50)        piano-keyboard-poll=MS  edge polling (default 4)
 //   piano-keyboard-rails=0      no RPMh votes (the rails as the boot stages left them)
 //   piano-keyboard-touchpad=V   the touchpad command's value on attach (default 1; 2: not sent)
-//   piano-keyboard-backlight=P  backlight 0..100 sent on attach (default 50: a visible sign that commands reach the cover; >100 none)
 //   piano-keyboard-auth=1       answer the cover's authentication as Linux does with its helper open (init, offline s3t1; the
 //                               final token needs the helper's secret: not sent). Default 0, as piano's Ubuntu runs
 //   piano-keyboard-raw=0        level 1 without the raw dump of every frame that is not an accelerometer sample
@@ -59,9 +58,9 @@
 //   piano-keyboard-tap-veto=0   send a tap even while a finger is on the touch screen (default 1: dropped, PianoTouchClient.h)
 //   piano-keyboard-invert=B     bit 0 X, bit 1 Y
 // The backlight and polling:
-//   piano-keyboard-backlight=P  keyboard backlight 0..100 on attach (default 0: off; over 100: not sent); the cover's
+//   piano-keyboard-backlight=P  keyboard backlight 0..100 on attach (default 50; over 100: not sent); the cover's
 //                               keyboard-brightness keys (consumer 0x79/0x7a/0x7c), if it sends them, step it by 10
-//   piano-keyboard-backlight-idle=S  backlight off after S s without a key or touch, back at the next (default 0: never)
+//   piano-keyboard-backlight-idle=S  backlight off after S s without a key or touch, back at the next (default 30; 0: never)
 //   piano-keyboard-poll=MS      the latch poll while reports flow (default 4)       piano-keyboard-idle-poll=MS  idle (default 30)
 //   piano-keyboard-slow-poll=MS detached or closed (default 200); the hall sensor every 500 ms
 //   piano-keyboard-irq=1        wait for gpio97's edge by the TLMM summary interrupt (SPI 208, package/common/PianoIrq.h) instead of
@@ -1517,6 +1516,7 @@ bool PianoKeyboard::sendCommand(const Command &cmd, bool log)
   const I2c r = fBus.write(kAddress, wire, kCommandWire);
   ++fCommands;
   if (r != I2c::ok) ++fCommandErrors;
+  else if (cmd.cmd == kCmdBacklight) fBacklight.noteSent(cmd.value);
   // Every LED command is logged (they are rare: attach, Caps Lock); the rest the first 20 and failures.
   if (wire[8] > 1)
     note("command %#04x %s (%u payload bytes): %s", cmd.cmd, cmd.what, wire[8], i2cName(r));
@@ -1914,11 +1914,14 @@ void PianoKeyboard::serve()
       sleepPark();
       edge = false;
     }
-    const uint64_t now = nowMs();
+    uint64_t now = nowMs();
     pollHall(now);
     pollHall2(now);
     if (fCover.enabled() || fCover.retryPending()) {   // retries require a known lit display, even with blank=0
-      if (__atomic_exchange_n(&fDisplayChanged, 0u, __ATOMIC_ACQ_REL) || now >= fDisplayReadMs) readDisplay(now);
+      if (__atomic_exchange_n(&fDisplayChanged, 0u, __ATOMIC_ACQ_REL) || now >= fDisplayReadMs) {
+        readDisplay(now);
+        now = nowMs();   // unblank can drain frames and advance fLastReadMs
+      }
       applyCover(fCover.tick(now), "the display stayed off after the early wake");
     }
     if (edge) {
@@ -1939,7 +1942,7 @@ void PianoKeyboard::serve()
     if (levelDue) ++fLevelReads;
     const bool quiet = !fConsecutiveErrors && fCover.irqQuiet(now, high);
     const uint32_t interval = fEdgeSeen ? fPoll.readIntervalMs(before, quiet) : 100u;
-    const bool due = edge || levelDue || fReadAgain || now - fLastReadMs >= interval;
+    const bool due = edge || levelDue || fReadAgain || elapsedMs(now, fLastReadMs) >= interval;
     unsigned burst = 0;
     if (due && !fCover.running()) {   // blanked: the MCU sleeps, nothing is read (an edge is dropped)
       fReadAgain = false;
@@ -1947,7 +1950,7 @@ void PianoKeyboard::serve()
     } else if (due) {
       do fReadAgain = readFrame();
       while (fReadAgain && ++burst < 8);
-      if (fReadAgain || burst) fPoll.activity(now);   // reports came
+      if (fReadAgain || burst) fPoll.activity(nowMs());   // reports came
     }
     if (fCover.retryPending()) {
       const uint64_t retryNow = nowMs();
@@ -1986,11 +1989,12 @@ void PianoKeyboard::serve()
         if (fAttached && fCover.running()) sendCommand(kCmdIndicator, caps ? kLedCapsOn : kLedCapsOff, "caps lock LED");   // else at the unblank
       }
     }
+    now = nowMs();   // frame handlers and unblank timestamp input after the I2C reads
     if (fAttached && fCover.running() && now >= fKeepaliveMs) {
       sendCommand(kCmdKeyboardPower, 1, "keyboard power (every 12 s)");
       fKeepaliveMs = now + 12000;
     }
-    backlight(fBacklight.tick(now), "backlight (idle: off)");
+    if (fAttached && fCover.running()) backlight(fBacklight.tick(now), "backlight (idle: off)");
     const uint64_t elapsed = now - fStartMs;
     if (elapsed >= nextDescribe) {
       describe(elapsed / 1000);
@@ -1999,7 +2003,7 @@ void PianoKeyboard::serve()
     // How long to sleep: no sleep while a burst goes on; 1 s after 50 read errors in a row; else the poll plan's period.
     const uint64_t after = nowMs();
     const PollMode mode = fPoll.mode(after, fAttached, fHall == 0 || !fCover.running());
-    fPoll.wake(now, mode);
+    fPoll.wake(after, mode);
     PollPlan::Minute minute;
     if (fPoll.takeMinute(&minute) && (++fWakeLogs <= 5 || fWakeLogs % 10 == 0))
       note("idle: %u wakeups in %u s, irq %u (%u active at %u ms, %u idle at %u ms, %u slow at %u ms%s), now %s; %u reads, %u frames "
@@ -2143,7 +2147,6 @@ void PianoKeyboard::unblank(const char *why, bool retry)
   bool sent = true;
   const char *attachQuery = "skipped";
   if (fAttached) {
-    fBacklight.detach();
     sent = sendAttachCommands(fBacklight.attach(nowMs()), fAttachByte, &attachQuery);
   } else {
     sent = sendCommand(kCmdKeyboardPower, 1, "keyboard power on (unblank)");
@@ -2220,8 +2223,8 @@ void PianoKeyboard::sleepPark()
   applyCover(fCover.sleep(false, now), "system wake, the display on or not known");
   fIrqWasLow = !level(kIrq);
   fReadAgain = fCover.running() && !fIrqWasLow;
-  fLastReadMs = now;
-  fPoll.activity(now);
+  // Unblank may have drained frames since the hall and display sample.
+  fLastReadMs = fPoll.activity(nowMs());
   note("wake %u: serving again; gpio95 %s while suspended, now %u; cover %s; MCU %s", n, latched ? "rose" : "did not rise",
        level(kStatus), fHall < 0 ? "not read" : fHall ? "open" : "closed", fCover.running() ? "running" : "blanked (the display is off)");
 }

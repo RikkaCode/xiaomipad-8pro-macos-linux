@@ -75,7 +75,7 @@ class HallDebounce {
   uint32_t waitMs(uint64_t now, uint32_t limit) const
   {
     if (!pending_) return limit;
-    const uint64_t elapsed = now >= edgeMs_ ? now - edgeMs_ : 0;
+    const uint64_t elapsed = elapsedMs(now, edgeMs_);
     const uint32_t left = elapsed < kConfirmMs ? kConfirmMs - uint32_t(elapsed) : 0;
     return left < limit ? left : limit;
   }
@@ -160,7 +160,7 @@ class CoverPower {
   }
   bool irqQuiet(uint64_t now, bool high) const
   {
-    return high && lastEdgeMs_ && timeEdges() && now >= lastEdgeMs_ && now - lastEdgeMs_ >= kQuietMs;
+    return high && lastEdgeMs_ && timeEdges() && elapsedMs(now, lastEdgeMs_) >= kQuietMs;
   }
   bool enabled() const { return enabled_; }
   bool running() const { return running_; }
@@ -244,7 +244,7 @@ class CoverPower {
   // Every pass: an early wake whose display did not come on within kEarlyWakeMs ends.
   Step tick(uint64_t nowMs)
   {
-    if (early_ && display_ == 0 && nowMs - earlySince_ >= kEarlyWakeMs) {
+    if (early_ && display_ == 0 && elapsedMs(nowMs, earlySince_) >= kEarlyWakeMs) {
       early_ = false;
       ++earlyTimeouts_;
       return settle(nowMs);
