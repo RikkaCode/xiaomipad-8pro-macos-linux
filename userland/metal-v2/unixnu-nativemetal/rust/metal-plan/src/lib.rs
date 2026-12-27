@@ -5282,6 +5282,30 @@ mod tests {
         let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert!(frozen.command_count >= 3);
 
+        // A padded tail is exactly one 16-byte block even at the end of both BOs.
+        for upload in [true, false] {
+            let freeze = |extent, side, stride, buffer_stride, texture_offset, buffer_offset| {
+                let mut plan = CommandPlan::new(9203, BackendKind::XnuAdreno, 0, 0);
+                if upload {
+                    plan.blit_copy_buffer_to_texture(staging_tok, buffer_offset, buffer_stride,
+                        bc7_tok, texture_offset, extent, extent, stride, 0, 0, side, side).unwrap();
+                } else {
+                    plan.blit_copy_texture_to_buffer(bc7_tok, texture_offset, extent, extent, stride,
+                        0, 0, side, side, staging_tok, buffer_offset, buffer_stride).unwrap();
+                }
+                plan.freeze_to_batch(&reg, &mut CacheOwnershipTracker::default(), 1).map(|_| ())
+            };
+            let end = bc7_size - 16;
+            for extent in [1, 2] {
+                assert_eq!(freeze(extent, 4, 64, 16, end, end), Ok(()));
+                assert_eq!(freeze(extent, 5, 64, 64, 0, 0), Err(EmitStatus::BoundsOverflow.into()));
+                assert_eq!(freeze(extent, 4, 15, 16, end, end), Err(EmitStatus::InvalidArgument.into()));
+                assert_eq!(freeze(extent, 4, 16, 15, end, end), Err(EmitStatus::InvalidArgument.into()));
+                assert_eq!(freeze(extent, 4, 64, 16, end + 1, end), Err(EmitStatus::BoundsOverflow.into()));
+                assert_eq!(freeze(extent, 4, 64, 16, end, end + 1), Err(EmitStatus::BoundsOverflow.into()));
+            }
+        }
+
         // Misaligned origin (2, 0) on 4x4 BC7 must be rejected with InvalidArgument.
         let mut bad_orig = CommandPlan::new(9201, BackendKind::XnuAdreno, 0, 0);
         bad_orig

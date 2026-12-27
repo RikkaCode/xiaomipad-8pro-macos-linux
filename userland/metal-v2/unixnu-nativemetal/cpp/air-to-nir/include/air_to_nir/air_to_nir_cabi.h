@@ -239,7 +239,7 @@ typedef struct NmAirIoSlot {
     uint32_t compmask;           /* Component bitmask (non-zero on all active inputs & outputs) */
     uint32_t half;               /* 1 if 16-bit half register */
     uint32_t sysval;             /* 1 if system value */
-    uint32_t interp_mode;        /* 0=smooth, 1=flat, 2=noperspective */
+    uint32_t interp_mode;        /* FS: 0=smooth, 1=flat, 2=noperspective. VS: 0=unknown, 1=float, 2=integer. */
     uint32_t bary;               /* FS input: 1 if fetched varying via bary.f */
     uint32_t flat;               /* FS input: 1 if flat varying */
     uint32_t aliased_components; /* FS output: aliased component mask */

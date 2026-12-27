@@ -3222,6 +3222,11 @@ paths = ["pins/metal-v2.lock.toml", "tools/build", "tools/build-support/metal_v2
 run = "python3 -m unittest tests/build/test_metal_v2_wiring.py"
 
 [[test]]
+name = "metal-v2-plan"
+paths = ["userland/metal-v2/unixnu-nativemetal/rust/metal-plan/", "userland/metal-v2/unixnu-nativemetal/schema/rust/"]
+run = 'CARGO_TARGET_DIR="$OUT/target" cargo test --locked --offline --manifest-path userland/metal-v2/unixnu-nativemetal/rust/metal-plan/Cargo.toml'
+
+[[test]]
 name = "metal-v2-backend-xnu-adreno"
 paths = [
   "userland/metal-v2/unixnu-nativemetal/Cargo.toml",
@@ -3335,7 +3340,18 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 
 [[test]]
 name = "metal-v2-pm4-flex"
-paths = ["userland/metal-v2/unixnu-nativemetal/schema/include/", "userland/metal-v2/unixnu-nativemetal/cpp/stage_c/include/", "userland/metal-v2/unixnu-nativemetal/cpp/stage_c/src/nmv2_device_caps.c", "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/include/", "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/vendor_nmv2/include/", "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/vendor_nmv2/src/nmv2_pm4_encoder.c", "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/src/", "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/tests/pm4_a830_flex_test.cpp"]
+paths = [
+  "userland/metal-v2/unixnu-nativemetal/objc/NativeAdrenoMetalV2/nmv2_depth_stencil_view.h",
+  "userland/metal-v2/unixnu-nativemetal/objc/NativeAdrenoMetalV2/nmv2_blit_geometry.h",
+  "userland/metal-v2/unixnu-nativemetal/schema/include/",
+  "userland/metal-v2/unixnu-nativemetal/cpp/stage_c/include/",
+  "userland/metal-v2/unixnu-nativemetal/cpp/stage_c/src/nmv2_device_caps.c",
+  "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/include/",
+  "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/vendor_nmv2/include/",
+  "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/vendor_nmv2/src/nmv2_pm4_encoder.c",
+  "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/src/",
+  "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/tests/pm4_a830_flex_test.cpp",
+]
 run = '''
 p=userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830
 sc=userland/metal-v2/unixnu-nativemetal/cpp/stage_c

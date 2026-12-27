@@ -944,10 +944,10 @@ static nmv2_status_t emit_shader_const_ranges(nmv2_pm4_stream_t *stream,
 
     if (shader->driver_params_words > 0u && draw) {
         if (!emitted_dp_from_ubo) {
-            uint32_t dp_vec4s = (shader->driver_params_words + 3u) / 4u;
-            if (dp_vec4s > 10u) {
+            if (shader->driver_params_words > 40u) {
                 return NMV2_ERR_CAPACITY;
             }
+            uint32_t dp_vec4s = (shader->driver_params_words + 3u) / 4u;
             uint32_t dp[40];
             fill_vs_driver_params(draw, dp);
             nmv2_status_t st = emit_const_load_direct(stream, shader->stage,
@@ -2844,7 +2844,7 @@ static nmv2_status_t emit_rb_resolve_attachment(nmv2_pm4_stream_t *stream,
      * (a6xx.xml RB_RESOLVE_OPERATION BUFFER_ID; turnip tu_clear_blit.cc
      * concurrent-resolve groups keep .last = 0, so `last` stays 0 here).
      * STENCIL8 is the only is_depth-side format mapping to FMT6_8_UINT/bpp1
-     * (nmv2_a830_map_pixel_format); depth formats map to FMT6_32_FLOAT. */
+     * (nmv2_a830_map_pixel_format); D16 and D32 both use the depth slot. */
     if (is_depth) {
         bool stencil_fmt = (sys_info->fmt == NMV2_FMT6_8_UINT && sys_info->bpp == 1u);
         uint32_t required_slot = stencil_fmt ? NMV2_A8XX_RB_RESOLVE_BUFFER_ID_STENCIL

@@ -1422,6 +1422,22 @@ static NmEmitStatus emit_mem_copy_m2m_chunked(EmitContext &ctx,
     return NM_EMIT_OK;
 }
 
+// CP writes bypass UCHE. Drain them before invalidation and preserve dirty
+// shader lines with the same clean-before-invalidate sequence as render blits.
+static NmEmitStatus sync_copy_writes(EmitContext &ctx) {
+    const auto room = ensure_room_or_split(ctx, 24u, 0u);
+    if (room != NM_EMIT_OK) return room;
+    if (ctx.cp_mem_write_dirty) {
+        const auto st = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_MEM_WRITES, nullptr, 0u);
+        if (st != NMV2_OK) return map_nmv2_status(st);
+    }
+    const auto st = nmv2_pm4_emit_rb_to_tpl1_barrier(
+        &ctx.stream, ctx.ccu_or_a2d_dirty, false, true, true);
+    if (st != NMV2_OK) return map_nmv2_status(st);
+    ctx.cp_mem_write_dirty = false;
+    return NM_EMIT_OK;
+}
+
 static NmEmitStatus emit_mem_copy_ctx(EmitContext &ctx,
                                       uint64_t src_va,
                                       uint64_t dst_va,
@@ -1442,15 +1458,10 @@ static NmEmitStatus emit_mem_copy_ctx(EmitContext &ctx,
         if (head > 0ULL && head <= rem) {
             const NmEmitStatus hst = emit_mem_copy_m2m_chunked(ctx, cur_src, cur_dst, head);
             if (hst != NM_EMIT_OK) return hst;
-            const NmEmitStatus sst = ensure_room_or_split(ctx, 16u, 0u);
-            if (sst != NM_EMIT_OK) return sst;
-            nmv2_status_t wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_MEM_WRITES, nullptr, 0u);
-            if (wst != NMV2_OK) return map_nmv2_status(wst);
-            const uint32_t ev_inv = nmv2_a8xx_cp_event_write7(NMV2_EV_CACHE_INVALIDATE7);
-            wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_EVENT_WRITE7, &ev_inv, 1u);
-            if (wst != NMV2_OK) return map_nmv2_status(wst);
-            wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_FOR_IDLE, nullptr, 0u);
-            if (wst != NMV2_OK) return map_nmv2_status(wst);
+            if (rem - head >= 64ULL) {
+                const auto st = sync_copy_writes(ctx);
+                if (st != NM_EMIT_OK) return st;
+            }
             cur_src += head;
             cur_dst += head;
             rem -= head;
@@ -1489,10 +1500,8 @@ static NmEmitStatus emit_mem_copy_ctx(EmitContext &ctx,
         }
         if (rem > 0ULL) {
             if (did_a2d) {
-                const NmEmitStatus fst = ensure_room_or_split(ctx, 24u, 0u);
-                if (fst != NM_EMIT_OK) return fst;
-                const nmv2_status_t bst = nmv2_pm4_emit_rb_to_tpl1_barrier(&ctx.stream, true, false, true, true);
-                if (bst != NMV2_OK) return map_nmv2_status(bst);
+                const auto st = sync_copy_writes(ctx);
+                if (st != NM_EMIT_OK) return st;
             }
             return emit_mem_copy_m2m_chunked(ctx, cur_src, cur_dst, rem);
         }
@@ -3282,6 +3291,7 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
         return NM_EMIT_OK;
     };
 
+    uint32_t pass_reloc = 0;
     for (uint32_t ci = 0u; ci < hdr.command_count; ++ci) {
         const NmCommandRecord &cmd = commands[ci];
         add_cmd_refs(ctx, cmd, resources, hdr.resource_count);
@@ -3711,17 +3721,50 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     }
                     std::memcpy(&sep_stencil_desc, payload_base + cmd.payload_offset + resolve_off,
                                 sizeof(sep_stencil_desc));
-                    if (sep_stencil_desc.pixel_format != NM_FMT_NONE && sep_stencil_desc.va != 0ULL) {
-                        has_sep_stencil_desc = true;
+                    if (sep_stencil_desc.pixel_format == NM_FMT_NONE) {
+                        return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "missing stencil format");
                     }
+                    has_sep_stencil_desc = true;
                 }
                 if (rp_pl.has_depth_stencil && rp_pl.depth_stencil.pixel_format != NM_FMT_NONE) {
                     if (rp_pl.depth_stencil.layout == NM_LAYOUT_UBWC_4) {
                         return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "ds UBWC unsupported");
                     }
-                    populate_surface_from_att(rp_pl.depth_stencil, rp.sample_count,
-                                              find_resource_by_va_ctx(ctx, resources, hdr.resource_count, rp_pl.depth_stencil.va, false),
-                                              &dbo, &rp.depth_surface);
+                    // metal-plan emits relocations in command order. Each active color and its
+                    // optional resolve precede depth, separate stencil, then optional visibility.
+                    // VA alone cannot distinguish a root texture from a resident view.
+                    while (pass_reloc < hdr.reloc_count && relocs[pass_reloc].command_index < ci) ++pass_reloc;
+                    uint32_t depth_reloc = pass_reloc;
+                    for (uint32_t i = 0; i < rp.color_count; ++i) {
+                        if (rp_pl.colors[i].pixel_format == NM_FMT_NONE) continue;
+                        ++depth_reloc;
+                        if (rp_pl.colors[i].flags & NM_ATT_FLAG_HAS_RESOLVE_TARGET) ++depth_reloc;
+                    }
+                    auto ds_resource = [&](const NmRenderPassAttachmentDesc &att, uint32_t index)
+                        -> const NmResourceDescriptor * {
+                        if (hdr.reloc_count) {
+                            if (index >= hdr.reloc_count) return nullptr;
+                            const auto &rel = relocs[index];
+                            if (rel.command_index != ci || rel.offset_in_resource || rel.expected_va != att.va)
+                                return nullptr;
+                            // The batch validator already checked resource_index and expected_va.
+                            return &resources[rel.resource_index];
+                        }
+                        // Legacy batches without relocations must not guess between aliases.
+                        if (att.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)
+                            return find_resource_by_va_ctx(ctx, resources, hdr.resource_count, att.va, false);
+                        const NmResourceDescriptor *match = nullptr;
+                        for (uint32_t i = 0; i < hdr.resource_count; ++i) {
+                            const auto &rd = resources[i];
+                            if (rd.gpu_addr.va != att.va || rd.gpu_addr.size_bytes != att.size_bytes ||
+                                rd.pixel_format != att.pixel_format) continue;
+                            if (match) return nullptr;
+                            match = &rd;
+                        }
+                        return match;
+                    };
+                    const auto *depth_rd = ds_resource(rp_pl.depth_stencil, depth_reloc);
+                    populate_surface_from_att(rp_pl.depth_stencil, rp.sample_count, depth_rd, &dbo, &rp.depth_surface);
                     rp.depth_load_action = static_cast<nmv2_load_action_t>(rp_pl.depth_stencil.load_action);
                     rp.depth_store_action = static_cast<nmv2_store_action_t>(rp_pl.depth_stencil.store_action);
                     uint32_t dc = rp_pl.depth_stencil.clear_value[0];
@@ -3751,19 +3794,53 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         rp.stencil_load_action = decoded_s_load;
                         rp.stencil_store_action = decoded_s_store;
                         rp.clear_stencil = rp_pl.stencil_clear_value;
-                    } else if (has_sep_stencil_desc) {
-                        if (sep_stencil_desc.layout == NM_LAYOUT_UBWC_4) {
-                            return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "sep stencil UBWC unsupported");
+                    } else if (has_sep_stencil_desc ||
+                               rp_pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                        auto plane = has_sep_stencil_desc ? sep_stencil_desc : rp_pl.depth_stencil;
+                        if (plane.layout == NM_LAYOUT_UBWC_4) {
+                            return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "stencil UBWC unsupported");
                         }
-                        populate_surface_from_att(sep_stencil_desc, rp.sample_count,
-                                                  find_resource_by_va_ctx(ctx, resources, hdr.resource_count, sep_stencil_desc.va, false),
-                                                  &sbo, &rp.stencil_surface);
-                        rp.stencil_load_action = static_cast<nmv2_load_action_t>(sep_stencil_desc.load_action);
-                        rp.stencil_store_action = static_cast<nmv2_store_action_t>(sep_stencil_desc.store_action);
-                        rp.clear_stencil = rp_pl.stencil_clear_value;
-                    } else if (rp_pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
-                        rp.stencil_load_action = decoded_s_load;
-                        rp.stencil_store_action = decoded_s_store;
+                        const auto *stencil_rd = has_sep_stencil_desc ? ds_resource(plane, depth_reloc + 1) : depth_rd;
+                        // The frontend splits all D32S8 views, including single slices of arrays.
+                        // A single tiled D32S8 image stores S8 after the aligned depth plane.
+                        if (plane.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                            if (plane.va != 0u) {
+                                if (plane.layout != NM_LAYOUT_TILED_6_3) {
+                                    return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "D32S8 layout");
+                                }
+                                if (!stencil_rd || stencil_rd->pixel_format != plane.pixel_format ||
+                                    stencil_rd->gpu_addr.size_bytes != plane.size_bytes ||
+                                    stencil_rd->width != plane.width || stencil_rd->height != plane.height ||
+                                    stencil_rd->stride_bytes != plane.stride_bytes) {
+                                    return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode,
+                                                   "D32S8 attachment resource mismatch");
+                                }
+                                if (stencil_rd->token.kind == NM_RES_TEXTURE_VIEW) {
+                                    // A view's span does not identify where the parent's depth array ends.
+                                    return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode,
+                                                   "D32S8 view requires explicit stencil plane");
+                                }
+                                NmA830Tiled63Layout layout{};
+                                uint64_t offset = 0;
+                                const auto st = nm_a830_compute_d32s8_stencil_plane(
+                                    plane.width, plane.height, plane.stride_bytes, rp.sample_count, &offset, &layout);
+                                if (st != NM_EMIT_OK)
+                                    return fail_at(st, __FILE__, __LINE__, ci, cmd.opcode, "D32S8 geometry");
+                                if (offset > plane.size_bytes || layout.total_bo_bytes > plane.size_bytes - offset ||
+                                    plane.size_bytes > UINT64_MAX - plane.va) {
+                                    return fail_at(NM_EMIT_ERR_BOUNDS_OVERFLOW, __FILE__, __LINE__, ci, cmd.opcode, "D32S8 stencil range");
+                                }
+                                plane.va += offset;
+                                plane.size_bytes = layout.total_bo_bytes;
+                                plane.stride_bytes = layout.pixel_pitch;
+                            }
+                            plane.pixel_format = NM_FMT_STENCIL8;
+                        }
+                        populate_surface_from_att(plane, rp.sample_count, stencil_rd, &sbo, &rp.stencil_surface);
+                        rp.stencil_load_action = has_sep_stencil_desc
+                            ? static_cast<nmv2_load_action_t>(plane.load_action) : decoded_s_load;
+                        rp.stencil_store_action = has_sep_stencil_desc
+                            ? static_cast<nmv2_store_action_t>(plane.store_action) : decoded_s_store;
                         rp.clear_stencil = rp_pl.stencil_clear_value;
                     }
                 }
@@ -3940,8 +4017,8 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         pass_has_memoryless = true;
                     }
                 }
-                if (rp_pl.has_depth_stencil && rp_pl.depth_stencil.pixel_format != NM_FMT_NONE &&
-                    rp.depth_surface.bo == nullptr && rp.stencil_surface.bo == nullptr) {
+                // Either plane can be transient even when the other has a backing BO.
+                if ((rp.depth_surface_flags | rp.stencil_surface_flags) & NMV2_SURFACE_FLAG_MEMORYLESS) {
                     pass_has_memoryless = true;
                 }
                 static const bool sFlexRender = []() {
@@ -4861,7 +4938,9 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 }
                 nmv2_pixel_format_t pf{};
                 uint32_t b2t_bw = 1u, b2t_bh = 1u, b2t_block_bytes = 0u;
-                if (!map_nm_to_nmv2_pixel_format(cp.pixel_format, &pf)) {
+                /* A2D rejects depth surfaces. Use raw integer aliases for plane copies. */
+                if (cp.pixel_format == NM_FMT_DEPTH16_UNORM || cp.pixel_format == NM_FMT_DEPTH32_FLOAT ||
+                    cp.pixel_format == NM_FMT_STENCIL8 || !map_nm_to_nmv2_pixel_format(cp.pixel_format, &pf)) {
                     if (!resolve_b2t_copy_format(cp.pixel_format, &pf, &b2t_bw, &b2t_bh, &b2t_block_bytes)) {
                         return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t fmt");
                     }
@@ -4875,10 +4954,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 }
                 const uint32_t tx_origin_x = cp.origin_x / b2t_bw;
                 const uint32_t tx_origin_y = cp.origin_y / b2t_bh;
-                const uint32_t tx_copy_w = (cp.copy_width + b2t_bw - 1u) / b2t_bw;
-                const uint32_t tx_copy_h = (cp.copy_height + b2t_bh - 1u) / b2t_bh;
-                const uint32_t tx_tex_w = (cp.tex_width + b2t_bw - 1u) / b2t_bw;
-                const uint32_t tx_tex_h = (cp.tex_height + b2t_bh - 1u) / b2t_bh;
+                const uint32_t tx_copy_w = (static_cast<uint64_t>(cp.copy_width) + b2t_bw - 1u) / b2t_bw;
+                const uint32_t tx_copy_h = (static_cast<uint64_t>(cp.copy_height) + b2t_bh - 1u) / b2t_bh;
+                const uint32_t tx_tex_w = (static_cast<uint64_t>(cp.tex_width) + b2t_bw - 1u) / b2t_bw;
+                const uint32_t tx_tex_h = (static_cast<uint64_t>(cp.tex_height) + b2t_bh - 1u) / b2t_bh;
                 nmv2_a830_format_info_t finfo{};
                 if (nmv2_a830_map_pixel_format(pf, &finfo) != NMV2_OK || finfo.bpp == 0u) {
                     return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t finfo");
@@ -4946,22 +5025,8 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             : emit_mem_copy_ctx(ctx, t_row, b_row, row_bytes);
                         if (rst != NM_EMIT_OK) return fail_at(rst, __FILE__, __LINE__, ci, cmd.opcode, "b2t linear row");
                     }
-                    if (ensure_room_or_split(ctx, 24u, 0u) != NM_EMIT_OK) {
-                        return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "b2t linear sync");
-                    }
-                    if (ctx.ccu_or_a2d_dirty) {
-                        const nmv2_status_t bst = nmv2_pm4_emit_rb_to_tpl1_barrier(&ctx.stream, true, false, true, true);
-                        if (bst != NMV2_OK) return fail_at(map_nmv2_status(bst), __FILE__, __LINE__, ci, cmd.opcode, "b2t linear ccu");
-                    } else {
-                        nmv2_status_t wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_MEM_WRITES, nullptr, 0u);
-                        if (wst != NMV2_OK) return fail_at(map_nmv2_status(wst), __FILE__, __LINE__, ci, cmd.opcode, "b2t linear wmw");
-                        const uint32_t ev_inv = nmv2_a8xx_cp_event_write7(NMV2_EV_CACHE_INVALIDATE7);
-                        wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_EVENT_WRITE7, &ev_inv, 1u);
-                        if (wst != NMV2_OK) return fail_at(map_nmv2_status(wst), __FILE__, __LINE__, ci, cmd.opcode, "b2t linear inv");
-                        wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_FOR_IDLE, nullptr, 0u);
-                        if (wst != NMV2_OK) return fail_at(map_nmv2_status(wst), __FILE__, __LINE__, ci, cmd.opcode, "b2t linear wfi");
-                    }
-                    ctx.cp_mem_write_dirty = false;
+                    const auto st = sync_copy_writes(ctx);
+                    if (st != NM_EMIT_OK) return fail_at(st, __FILE__, __LINE__, ci, cmd.opcode, "b2t linear sync");
                     ctx.has_gpu_writes = true;
                     push_prof_blit(prof_bt_start, prof_bt_kind, cp.copy_width, cp.copy_height, cp.pixel_format, 1u, 1u);
                     reset_barrier_satisfied(ctx);

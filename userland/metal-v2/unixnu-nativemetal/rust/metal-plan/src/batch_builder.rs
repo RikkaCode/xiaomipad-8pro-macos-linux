@@ -176,6 +176,13 @@ fn push_range<T: Copy>(arena: &mut Vec<T>, items: &[T]) -> ArenaRange {
     ArenaRange { start, len: items.len() as u32 }
 }
 
+// A tail mip may occupy only part of its final physical block. Bounds are
+// in blocks, while the payload retains logical texel dimensions.
+fn blit_axis_fits(origin: u32, count: u32, extent: u32, block: u32) -> bool {
+    let end = u64::from(origin) + u64::from(count);
+    end.div_ceil(u64::from(block)) <= u64::from(extent.div_ceil(block))
+}
+
 /// Validates an explicit bindless table slice: slot `0..8`, at least one 64 B descriptor,
 /// 64 B-aligned offset and size (Adreno 740 `SP_*_BINDLESS_BASE` 64B descriptor alignment,
 /// matching Mesa Turnip `FDL6_TEX_CONST_DWORDS = 16 dwords`).
@@ -6319,8 +6326,8 @@ impl CommandPlan {
                     let eff_w = if dst_tex_width > 0 { dst_tex_width } else { dst_desc.width };
                     let eff_h = if dst_tex_height > 0 { dst_tex_height } else { dst_desc.height };
                     let eff_stride = if dst_tex_stride > 0 { dst_tex_stride } else { dst_desc.stride_bytes };
-                    if u64::from(origin_x).saturating_add(u64::from(copy_width)) > u64::from(eff_w)
-                        || u64::from(origin_y).saturating_add(u64::from(copy_height)) > u64::from(eff_h)
+                    if !blit_axis_fits(origin_x, copy_width, eff_w, bw)
+                        || !blit_axis_fits(origin_y, copy_height, eff_h, bh)
                     {
                         eprintln!(
                             "[NM-V2-BOUNDS] B2T rect orig=({},{}) copy=({}x{}) eff=({}x{}) fmt={} bw={} bh={}",
@@ -6334,8 +6341,8 @@ impl CommandPlan {
                     if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
                         return Err(EmitStatus::InvalidArgument.into());
                     }
-                    let copy_bx = (copy_width + bw - 1) / bw;
-                    let copy_by = (copy_height + bh - 1) / bh;
+                    let copy_bx = copy_width.div_ceil(bw);
+                    let copy_by = copy_height.div_ceil(bh);
                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
                     let end_x_blocks = (u64::from(origin_x)
                         + u64::from(copy_width)
@@ -6500,8 +6507,8 @@ impl CommandPlan {
                     let eff_w = if src_tex_width > 0 { src_tex_width } else { src_desc.width };
                     let eff_h = if src_tex_height > 0 { src_tex_height } else { src_desc.height };
                     let eff_stride = if src_tex_stride > 0 { src_tex_stride } else { src_desc.stride_bytes };
-                    if u64::from(origin_x).saturating_add(u64::from(copy_width)) > u64::from(eff_w)
-                        || u64::from(origin_y).saturating_add(u64::from(copy_height)) > u64::from(eff_h)
+                    if !blit_axis_fits(origin_x, copy_width, eff_w, bw)
+                        || !blit_axis_fits(origin_y, copy_height, eff_h, bh)
                     {
                         eprintln!(
                             "[NM-V2-BOUNDS] T2B rect orig=({},{}) copy=({}x{}) eff=({}x{}) fmt={}",
@@ -6515,8 +6522,8 @@ impl CommandPlan {
                     if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
                         return Err(EmitStatus::InvalidArgument.into());
                     }
-                    let copy_bx = (copy_width + bw - 1) / bw;
-                    let copy_by = (copy_height + bh - 1) / bh;
+                    let copy_bx = copy_width.div_ceil(bw);
+                    let copy_by = copy_height.div_ceil(bh);
                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
                     let end_x_blocks = (u64::from(origin_x)
                         + u64::from(copy_width)
