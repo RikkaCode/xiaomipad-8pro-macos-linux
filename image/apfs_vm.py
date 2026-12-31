@@ -22,6 +22,7 @@ import shlex
 import shutil
 import struct
 import subprocess
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -289,9 +290,16 @@ def initramfs(tools, script, path, binaries=None):
     """BINARIES: {guest path: host program} to add; they may use only the C library tar's own libraries bring."""
     if isinstance(tools, Arm64Tools) and binaries:
         raise Failed('Arm64Tools does not allow extra guest binaries')
-    root = path.with_suffix('.d')
-    if root.exists():
-        shutil.rmtree(root)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f'.{path.name}.', dir=path.parent) as stage:
+        archive = Path(stage) / path.name
+        _build_initramfs(tools, script, Path(stage) / 'root', archive, binaries)
+        os.replace(archive, path)
+    return path
+
+
+def _build_initramfs(tools, script, root, archive, binaries):
     for directory in ('bin', 'dev', 'proc', 'sys', 'tmp', 'm', 'usr/bin'):
         (root / directory).mkdir(parents=True, exist_ok=True)
     if isinstance(tools, Arm64Tools):
@@ -323,11 +331,9 @@ def initramfs(tools, script, path, binaries=None):
     (root / 'job.sh').write_text(script)
     os.chmod(root / 'init', 0o755)
     listing = subprocess.check_output(['find', '.', '-print0'], cwd=root)
-    with open(path, 'wb') as out:
+    with open(archive, 'wb') as out:
         subprocess.run(['cpio', '--quiet', '-o', '-H', 'newc', '-R', '0:0', '-0'], cwd=root, input=listing,
                        stdout=out, check=True)
-    shutil.rmtree(root)
-    return path
 
 
 def _guest_command(tools, image, disks, memory_mib, cpus, ranges):
@@ -384,8 +390,9 @@ def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, 
     finally:
         image.unlink(missing_ok=True)
     text = Path(log).read_text(errors='replace')
-    if result.returncode or OK not in text.splitlines():
-        tail = '\n'.join(text.splitlines()[-25:])
+    lines = text.splitlines()
+    if result.returncode != 0 or OK not in lines or any(re.match(r'APFS-JOB-FAILED(?:\s|$)', line) for line in lines):
+        tail = '\n'.join(lines[-25:])
         raise Failed(f'helper {name} failed (log {log}):\n{tail}')
     return text
 
