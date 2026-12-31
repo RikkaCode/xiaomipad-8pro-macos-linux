@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 """Unit tests for APFS checkpoint identity and commit readback helpers in image/system_disk.py."""
+import base64
 import hashlib
+import io
+import json
 import os
+import platform
 import subprocess
 from types import SimpleNamespace
 from pathlib import Path
@@ -9,6 +13,7 @@ import struct
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -414,6 +419,548 @@ class GuestJobCleanup(unittest.TestCase):
         self.disk.touch()
         self.assertIn(apfs_vm.OK, self.run_job())
         self.assertFalse(self.archive.exists())
+
+
+# Guest sizing, 128 MiB disk, and timeout match prototype ref eff4fbd
+# (tools/arm64-host/scripts/apfs-qemu-experiment.py:103,117-119); the 600 s per-guest
+# budget also caps native test tools (qemu --version, mkapfs, apfsck) to avoid unbounded waits.
+ARM64_CPUS = 2
+ARM64_MEMORY_MIB = 1024
+ARM64_JOB_TIMEOUT_S = 600
+ARM64_DISK_MIB = 128
+
+
+def _fake_elf(machine=183, endian=1, tail=b''):
+    head = bytearray(64)
+    head[0:6] = bytes((0x7F, ord('E'), ord('L'), ord('F'), 2, endian))
+    struct.pack_into('<H', head, 18, machine)
+    return bytes(head) + tail
+
+
+def _fake_arm64_image(magic=b'ARMd'):
+    head = bytearray(64)
+    head[56:60] = magic
+    return bytes(head)
+
+
+def _write_arm64_kit(root, overrides=None, release='7.0.0-56-generic', drop=()):
+    kit = root / 'kit'
+    kit.mkdir(exist_ok=True)
+    overrides = overrides or {}
+    lines = ['[guest]', f'release = "{release}"', '', '[files]']
+    for name in sorted(apfs_vm.ARM64_KIT_FILES):
+        if name in drop:
+            continue
+        if name in overrides:
+            data = overrides[name]
+        elif name == 'Image':
+            data = _fake_arm64_image()
+        elif name == 'apfs.ko':
+            data = _fake_elf(tail=f'\x00vermagic={release} SMP preempt mod_unload aarch64\x00'.encode())
+        else:
+            data = _fake_elf(tail=name.encode())
+        path = kit / name
+        path.write_bytes(data)
+        lines.append(f'"{name}" = "{hashlib.sha256(data).hexdigest()}"')
+    lock = root / 'arm64-apfs.lock.toml'
+    lock.write_text('\n'.join(lines) + '\n')
+    return kit, lock
+
+
+class Arm64ApfsVmTests(unittest.TestCase):
+    def test_default_x86_pins_and_command_unchanged(self):
+        expected_release = tomllib.loads(apfs_vm.LOCK.read_text())['guest']['release']
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith('APFS_')}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, clean_env, clear=True), \
+             patch.object(apfs_vm.os, 'access', return_value=True):
+            root = Path(tmp)
+            disk = root / 'disk.img'
+            disk.touch()
+            tools = apfs_vm.Tools(root)
+            self.assertEqual(tools.release, expected_release)
+            seen = {}
+
+            def fake_initramfs(_tools, _script, path, _binaries):
+                path.write_bytes(b'cpio')
+                return path
+
+            def fake_run(command, stdout, **kwargs):
+                seen['command'] = command
+                stdout.write(apfs_vm.OK + '\n')
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.object(apfs_vm, 'initramfs', fake_initramfs), patch.object(apfs_vm.subprocess, 'run', fake_run):
+                apfs_vm.job(tools, 'x86', 'true', [(disk, True)], root / 'x86.log')
+            self.assertEqual(seen['command'], [
+                'qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', '4096', '-smp', '4',
+                '-kernel', f'/boot/vmlinuz-{expected_release}', '-initrd', str(root / 'x86.initramfs'),
+                '-append', 'console=ttyS0 panic=-1 loglevel=3', '-nographic', '-no-reboot',
+                '-nodefaults', '-serial', 'stdio', '-drive',
+                f'file={disk.resolve()},format=raw,if=virtio,cache=writeback,aio=threads,readonly=off,discard=unmap',
+            ])
+
+    def test_arm64_kit_validation_rejects_mixed_or_stale_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kit, lock = _write_arm64_kit(root)
+            with patch.object(apfs_vm, 'ARM64_LOCK', lock), \
+                 patch.dict(os.environ, {'APFS_PREBUILT_DIR': str(root / 'nope'), 'APFS_GUEST_ROOT': str(root / 'nope')}):
+                tools = apfs_vm.Arm64Tools(root / 'work', kit)
+                self.assertEqual(tools.kernel(), (kit / 'Image').resolve())
+                self.assertEqual(tools.module(), (kit / 'apfs.ko').resolve())
+                self.assertEqual(tools.mkapfs(), (kit / 'mkapfs').resolve())
+                self.assertEqual(tools.apfsck(), (kit / 'apfsck').resolve())
+                self.assertEqual(tools.qemu(), (kit / 'qemu-system-aarch64').resolve())
+                with self.assertRaisesRegex(apfs_vm.Failed, 'offline kit'):
+                    tools.source('apfsprogs')
+
+            with patch.object(apfs_vm, 'ARM64_LOCK', lock):
+                with self.assertRaisesRegex(apfs_vm.Failed, 'does not exist'):
+                    apfs_vm.Arm64Tools(root / 'work', root / 'missing-kit')
+
+                # Stale/corrupted file fails SHA-256 verification.
+                (kit / 'tar').write_bytes(_fake_elf(tail=b'tampered'))
+                with self.assertRaisesRegex(apfs_vm.Failed, 'digest mismatch for tar'):
+                    apfs_vm.Arm64Tools(root / 'work', kit)
+
+                # Missing file fails verification.
+                (kit / 'tar').unlink()
+                with self.assertRaisesRegex(apfs_vm.Failed, 'missing regular file: tar'):
+                    apfs_vm.Arm64Tools(root / 'work', kit)
+
+            cases = [
+                ('x86_64_elf', {'tar': _fake_elf(machine=62)}, 'AArch64 little-endian ELF64'),
+                ('big_endian_elf', {'busybox': _fake_elf(endian=2)}, 'AArch64 little-endian ELF64'),
+                ('bad_image_magic', {'Image': _fake_elf()}, 'raw AArch64 Linux Image'),
+                ('wrong_vermagic', {'apfs.ko': _fake_elf(tail=b'\x00vermagic=6.14.0-29-generic SMP\x00')}, 'vermagic'),
+                ('missing_vermagic', {'apfs.ko': _fake_elf(tail=b'no-vermagic')}, 'vermagic'),
+            ]
+            for label, overrides, pattern in cases:
+                with self.subTest(case=label), tempfile.TemporaryDirectory() as sub:
+                    sub_kit, sub_lock = _write_arm64_kit(Path(sub), overrides=overrides)
+                    with patch.object(apfs_vm, 'ARM64_LOCK', sub_lock):
+                        with self.assertRaisesRegex(apfs_vm.Failed, pattern):
+                            apfs_vm.Arm64Tools(Path(sub) / 'work', sub_kit)
+
+            with tempfile.TemporaryDirectory() as sub:
+                sub_kit, sub_lock = _write_arm64_kit(Path(sub), drop=('tar',))
+                with patch.object(apfs_vm, 'ARM64_LOCK', sub_lock):
+                    with self.assertRaisesRegex(apfs_vm.Failed, 'required 14 kit files'):
+                        apfs_vm.Arm64Tools(Path(sub) / 'work', sub_kit)
+
+    def test_arm64_initramfs_layout_and_extra_binary_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kit, lock = _write_arm64_kit(root)
+            with patch.object(apfs_vm, 'ARM64_LOCK', lock):
+                tools = apfs_vm.Arm64Tools(root / 'work', kit)
+            with self.assertRaisesRegex(apfs_vm.Failed, 'extra guest binaries'):
+                apfs_vm.initramfs(tools, 'true\n', root / 'bad.initramfs', binaries={'/usr/bin/x': kit / 'tar'})
+
+            staged = {}
+
+            def fake_find(cmd, cwd):
+                stage = Path(cwd)
+                for item in stage.rglob('*'):
+                    rel = item.relative_to(stage).as_posix()
+                    staged[rel] = ('link', os.readlink(item)) if item.is_symlink() else (
+                        'dir' if item.is_dir() else ('file', item.stat().st_mode & 0o777, item.read_bytes()))
+                return b'.\0'
+
+            def fake_cpio(cmd, cwd, input, stdout, check):
+                stdout.write(b'cpio')
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(apfs_vm.shutil, 'which', side_effect=AssertionError('must not search host PATH')), \
+                 patch.object(apfs_vm.subprocess, 'check_output', fake_find), \
+                 patch.object(apfs_vm.subprocess, 'run', fake_cpio):
+                archive = apfs_vm.initramfs(tools, 'echo hi\n', root / 'arm64.initramfs')
+
+            self.assertTrue(archive.is_file())
+            self.assertFalse(archive.with_suffix('.d').exists())
+            self.assertEqual(staged['lib/aarch64-linux-gnu'], ('link', '../usr/lib/aarch64-linux-gnu'))
+            for name, guest in apfs_vm.ARM64_GUEST_BINS.items():
+                self.assertEqual(staged[guest], ('file', 0o755, (kit / name).read_bytes()))
+            for name in apfs_vm.ARM64_GUEST_LIBS:
+                self.assertEqual(staged[f'usr/lib/aarch64-linux-gnu/{name}'], ('file', 0o644, (kit / name).read_bytes()))
+            self.assertEqual(staged['apfs.ko'][2], (kit / 'apfs.ko').read_bytes())
+            self.assertEqual(staged['init'], ('file', 0o755, apfs_vm.INIT.encode()))
+            self.assertEqual(staged['job.sh'][2], b'echo hi\n')
+
+    def test_arm64_job_command_and_fault_injection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kit, lock = _write_arm64_kit(root)
+            with patch.object(apfs_vm, 'ARM64_LOCK', lock):
+                tools = apfs_vm.Arm64Tools(root / 'work', kit)
+            disk = root / 'disk.img'
+            disk.touch()
+            archive = root / 'work/arm64.initramfs'
+
+            def fake_initramfs(_tools, _script, path, _binaries):
+                path.write_bytes(b'cpio')
+                return path
+
+            def run_with(behavior, *, disks=None, ranges=None, binaries=None, writable=False):
+                seen = {}
+
+                def fake_run(command, stdout, **kwargs):
+                    seen['command'] = command
+                    seen['timeout'] = kwargs['timeout']
+                    if behavior == 'timeout':
+                        raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+                    if behavior == 'rc1':
+                        stdout.write('APFS-JOB-FAILED 1\n')
+                        return subprocess.CompletedProcess(command, 1)
+                    if behavior == 'no_ok':
+                        stdout.write('booted without marker\n')
+                        return subprocess.CompletedProcess(command, 0)
+                    stdout.write(apfs_vm.OK + '\n')
+                    return subprocess.CompletedProcess(command, 0)
+
+                with patch.object(apfs_vm, 'initramfs', fake_initramfs), patch.object(apfs_vm.subprocess, 'run', fake_run):
+                    out = apfs_vm.job(
+                        tools, 'arm64', 'true', [(disk, writable)] if disks is None else disks,
+                        root / 'arm64.log', memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS, timeout=5,
+                        ranges=ranges, binaries=binaries,
+                    )
+                return out, seen
+
+            for writable, ro_flag in ((True, 'off'), (False, 'on')):
+                with self.subTest(writable=writable):
+                    out, seen = run_with('ok', writable=writable)
+                    self.assertIn(apfs_vm.OK, out)
+                    self.assertFalse(archive.exists())
+                    self.assertEqual(seen['command'], [
+                        str((kit / 'qemu-system-aarch64').resolve()), '-machine', 'virt,accel=tcg', '-cpu', 'max',
+                        '-m', '1024', '-smp', '2', '-kernel', str((kit / 'Image').resolve()),
+                        '-initrd', str(archive), '-append', 'console=ttyAMA0 panic=-1 loglevel=3',
+                        '-no-reboot', '-nodefaults', '-nic', 'none', '-no-user-config',
+                        '-monitor', 'none', '-display', 'none', '-serial', 'stdio',
+                        '-drive', f'id=disk0,file={disk.resolve()},format=raw,if=none,cache=writeback,aio=threads,'
+                                  f'readonly={ro_flag},discard=unmap',
+                        '-device', 'virtio-blk-pci,drive=disk0,serial=apfs0',
+                    ])
+
+            faults = [
+                ('zero_disks', dict(disks=[]), 'single disk'),
+                ('two_disks', dict(disks=[(disk, True), (disk, False)]), 'single disk'),
+                ('ranges', dict(ranges={0: (0, 4096)}), 'disk ranges'),
+                ('extra_binaries', dict(binaries={'/usr/bin/x': kit / 'tar'}), 'extra guest binaries'),
+                ('non_regular_disk', dict(disks=[(root, False)]), 'regular image files'),
+            ]
+            for label, kwargs, pattern in faults:
+                with self.subTest(fault=label):
+                    with self.assertRaisesRegex(apfs_vm.Failed, pattern):
+                        run_with('ok', **kwargs)
+                    self.assertFalse(archive.exists())
+
+            for behavior, pattern in (('rc1', 'helper arm64 failed'), ('no_ok', 'helper arm64 failed'),
+                                      ('timeout', 'no result in 5 s')):
+                with self.subTest(behavior=behavior):
+                    with self.assertRaisesRegex(apfs_vm.Failed, pattern):
+                        run_with(behavior)
+                    self.assertFalse(archive.exists())
+
+            # Common volume_job protocol works unchanged for single disk and rejects ranges/multi-disk inputs.
+            def fake_ok_run(command, stdout, **kwargs):
+                stdout.write(apfs_vm.OK + '\n')
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.object(apfs_vm, 'initramfs', fake_initramfs), patch.object(apfs_vm.subprocess, 'run', fake_ok_run):
+                self.assertIn(apfs_vm.OK, apfs_vm.volume_job(
+                    tools, 'arm64', disk, 0, 'true', root / 'vol.log', writable=False,
+                    memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS, timeout=5,
+                ))
+                with self.assertRaisesRegex(apfs_vm.Failed, 'disk ranges'):
+                    apfs_vm.volume_job(tools, 'arm64', (disk, 0, 4096), 0, 'true', root / 'vol.log')
+                with self.assertRaisesRegex(apfs_vm.Failed, 'single disk'):
+                    apfs_vm.volume_job(tools, 'arm64', disk, 0, 'true', root / 'vol.log', inputs={'in0': (disk, 'file')})
+
+    def test_arm64_log_dir_creates_unique_subdirs_preserving_prior_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / 'logs-parent'
+            fallback_tmp = root / 'work-tmp'
+            with patch.dict(os.environ, {'APFS_ARM64_LOGS': str(parent)}):
+                run1 = _arm64_log_dir(fallback_tmp)
+                self.assertEqual(run1.parent, parent)
+                self.assertTrue(run1.name.startswith('apfs-'))
+                self.assertTrue(run1.is_dir())
+                (run1 / 'summary.json').write_text('{"run": 1}\n')
+
+                run2 = _arm64_log_dir(fallback_tmp)
+                self.assertNotEqual(run2, run1)
+                self.assertEqual(run2.parent, parent)
+                self.assertTrue(run2.name.startswith('apfs-'))
+                self.assertTrue(run2.is_dir())
+                self.assertEqual((run1 / 'summary.json').read_text(), '{"run": 1}\n')
+                self.assertFalse((run2 / 'summary.json').exists())
+
+            clean_env = {k: v for k, v in os.environ.items() if k != 'APFS_ARM64_LOGS'}
+            with patch.dict(os.environ, clean_env, clear=True):
+                fallback = _arm64_log_dir(fallback_tmp)
+                self.assertEqual(fallback, fallback_tmp / 'logs')
+                self.assertTrue(fallback.is_dir())
+
+
+def _arm64_log_dir(tmp):
+    parent_env = os.environ.get('APFS_ARM64_LOGS')
+    if parent_env:
+        parent = Path(parent_env)
+        parent.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix='apfs-', dir=parent))
+    log_dir = tmp / 'logs'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir
+
+
+def _exclusion_probe_tar_b64():
+    buf = io.BytesIO()
+    payload = b'exclude-check\n'
+    with tarfile.open(fileobj=buf, mode='w', format=tarfile.PAX_FORMAT) as archive:
+        info = tarfile.TarInfo('excl.txt')
+        # QEMU TCG guest starts near the Unix epoch; use mtime 0 so GNU tar does not emit a future-timestamp warning.
+        info.size, info.mode, info.uid, info.gid, info.mtime = len(payload), 0o644, 501, 20, 0
+        info.pax_headers = {
+            'SCHILY.xattr.osx.example': 'kept',
+            'SCHILY.xattr.osx.com.apple.decmpfs': 'blocked-decmpfs',
+            'SCHILY.xattr.osx.com.apple.fs.symlink': 'blocked-symlink',
+            'SCHILY.xattr.osx.com.apple.fs.firmlink': 'blocked-firmlink',
+            'SCHILY.xattr.osx.com.apple.ResourceFork': 'blocked-resource-fork',
+        }
+        archive.addfile(info, io.BytesIO(payload))
+    return base64.b64encode(buf.getvalue()).decode('ascii')
+
+
+@unittest.skipUnless(os.environ.get('APFS_ARM64_KIT'), 'set APFS_ARM64_KIT to run the ARM64 TCG APFS integration test')
+class Arm64ApfsIntegrationTests(unittest.TestCase):
+    """Opt-in unprivileged ARM64 TCG synthetic single-volume APFS test (RFC #240 PR 1).
+
+    Requires APFS_ARM64_KIT pointing to a trusted, read-only offline ARM64 kit directory matching
+    pins/arm64-apfs.lock.toml. When APFS_ARM64_LOGS is set, it is treated as a parent directory
+    and each run writes job/tool logs and summary.json into a unique apfs-* subdirectory beneath
+    it without removing or overwriting prior runs (when unset, logs stay under the temporary
+    directory):
+
+        APFS_ARM64_KIT=/path/to/kit APFS_ARM64_LOGS=/path/to/logs \\
+            python3 -m unittest tests.image.test_system_disk.Arm64ApfsIntegrationTests
+
+    Exercises a synthetic 128 MiB APFS image only (2 vCPU, 1024 MiB RAM, 600 s timeout); does not
+    claim real Apple volume, KVM, or full bundle support. Any tar warning in this test is treated
+    as fatal.
+    """
+
+    def test_arm64_tcg_apfs_roundtrip(self):
+        kit = Path(os.environ['APFS_ARM64_KIT'])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            log_dir = _arm64_log_dir(tmp)
+            print(f'ARM64 APFS logs: {log_dir}')
+            tools = apfs_vm.Arm64Tools(tmp / 'work', kit)
+            qemu_ver = subprocess.check_output(
+                [str(tools.qemu()), '--version'], text=True, timeout=ARM64_JOB_TIMEOUT_S,
+            ).splitlines()[0]
+
+            disk = tmp / 'apfs-sample.img'
+            with disk.open('wb') as stream:
+                stream.truncate(ARM64_DISK_MIB << 20)
+
+            t0 = time.monotonic()
+            mkapfs_res = subprocess.run(
+                [str(tools.mkapfs()), '-L', 'PR1Sample', str(disk)],
+                capture_output=True, text=True, check=False, timeout=ARM64_JOB_TIMEOUT_S,
+            )
+            t_mkapfs = time.monotonic() - t0
+            (log_dir / 'mkapfs.log').write_text(mkapfs_res.stdout + mkapfs_res.stderr)
+            self.assertEqual(mkapfs_res.returncode, 0, mkapfs_res.stdout + mkapfs_res.stderr)
+
+            hello_sha = hashlib.sha256(b'hello-tmpfs-payload\n').hexdigest()
+            tool_sha = hashlib.sha256(b'#!/bin/sh\necho ok\n').hexdigest()
+            meta_sha = hashlib.sha256(b'hello-apfs-xattr\n').hexdigest()
+            excl_sha = hashlib.sha256(b'exclude-check\n').hexdigest()
+
+            tar_helper = """run_tar() {
+    rm -f /tmp/tar.err
+    rc=0
+    /usr/bin/tar "$@" 2>/tmp/tar.err || rc=$?
+    if [ -s /tmp/tar.err ]; then
+        cat /tmp/tar.err >&2
+        return 1
+    fi
+    return "$rc"
+}
+"""
+            writer_script = build_volumes.ARCHIVE_OPTIONS + tar_helper + """test "$(cat /sys/block/vda/serial)" = apfs0
+test "$(cat /sys/block/vda/ro)" = 0
+
+mkdir -p /tmp/src/dir /tmp/src/bin /m/from-tmpfs
+printf 'hello-tmpfs-payload\\n' > /tmp/src/dir/hello.txt
+chmod 0640 /tmp/src/dir/hello.txt
+chown 501:20 /tmp/src/dir/hello.txt
+ln /tmp/src/dir/hello.txt /tmp/src/dir/hello.hard
+ln -s hello.txt /tmp/src/dir/hello.sym
+chmod 0750 /tmp/src/dir
+chown 501:20 /tmp/src/dir
+printf '#!/bin/sh\\necho ok\\n' > /tmp/src/bin/tool
+chmod 0755 /tmp/src/bin/tool
+chown 0:0 /tmp/src/bin/tool
+run_tar -C /tmp/src -cpf /tmp/tmpfs.tar dir bin
+run_tar -C /m/from-tmpfs --numeric-owner -xpf /tmp/tmpfs.tar
+
+mkdir -p /m/.scratch/sub /m/from-apfs
+printf 'hello-apfs-xattr\\n' > /m/.scratch/sub/meta.txt
+chmod 0640 /m/.scratch/sub/meta.txt
+chown 501:20 /m/.scratch/sub/meta.txt
+ln /m/.scratch/sub/meta.txt /m/.scratch/sub/meta.hard
+ln -s meta.txt /m/.scratch/sub/meta.sym
+/usr/bin/setfattr -n osx.example -v sample-value /m/.scratch/sub/meta.txt
+/usr/bin/setfattr -n trusted.apfs.archive_flags -v 0x01000000 /m/.scratch/sub/meta.txt
+printf 'zero-flags\\n' > /m/.scratch/sub/zero.txt
+chmod 0644 /m/.scratch/sub/zero.txt
+/usr/bin/setfattr -n trusted.apfs.archive_flags -v 0x01000000 /m/.scratch/sub/zero.txt
+/usr/bin/setfattr -n trusted.apfs.archive_flags -v 0x00000000 /m/.scratch/sub/zero.txt
+if err=$(/usr/bin/getfattr --absolute-names -n trusted.apfs.archive_flags /m/.scratch/sub/zero.txt 2>&1); then
+    echo "unexpected archive_flags on zero.txt: $err" >&2
+    exit 1
+fi
+case "$err" in
+    *"No such attribute"*|*"No data available"*) echo "WRITER-ZERO-ENODATA-OK" ;;
+    *) echo "unexpected zero archive_flags error: $err" >&2; exit 1 ;;
+esac
+chmod 0750 /m/.scratch/sub
+chown 501:20 /m/.scratch/sub
+run_tar -C /m/.scratch -cpf /tmp/apfs.tar sub
+run_tar -C /m/from-apfs --numeric-owner -xpf /tmp/apfs.tar
+rm -rf /m/.scratch
+
+mkdir -p /m/from-excl
+printf '%s' "$EXCL_TAR_B64" | base64 -d > /tmp/excl.tar
+run_tar -C /m/from-excl --numeric-owner -xpf /tmp/excl.tar
+sync
+"""
+            t_w0 = time.monotonic()
+            write_out = apfs_vm.volume_job(
+                tools, 'pr1-write', disk, 0, writer_script, log_dir / 'write.log',
+                env={'EXCL_TAR_B64': _exclusion_probe_tar_b64()}, writable=True,
+                memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS, timeout=ARM64_JOB_TIMEOUT_S,
+            )
+            t_write = time.monotonic() - t_w0
+            self.assertIn('WRITER-ZERO-ENODATA-OK', write_out)
+            sha_after_write = apfs_vm.sha256_file(disk)
+
+            t_ck0 = time.monotonic()
+            apfsck_log = log_dir / 'apfsck.log'
+            with apfsck_log.open('w') as log:
+                apfsck_res = subprocess.run(
+                    [str(tools.apfsck()), str(disk)],
+                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=ARM64_JOB_TIMEOUT_S,
+                )
+                log.write(f'\n[apfsck rc={apfsck_res.returncode}]\n')
+            t_apfsck = time.monotonic() - t_ck0
+            self.assertEqual(apfsck_res.returncode, 0, apfsck_log.read_text(errors='replace'))
+            sha_before_read = apfs_vm.sha256_file(disk)
+            self.assertEqual(sha_before_read, sha_after_write)
+
+            reader_script = build_volumes.ARCHIVE_OPTIONS + tar_helper + f"""test "$(cat /sys/block/vda/serial)" = apfs0
+test "$(cat /sys/block/vda/ro)" = 1
+grep -q ' /m apfs ro[, ]' /proc/mounts
+if touch /m/ro-write-check 2>/dev/null; then
+    echo "unexpected write on RO mount" >&2
+    exit 1
+fi
+
+test "$(stat -c '%u %g %a' /m/from-tmpfs/dir)" = "501 20 750"
+test "$(stat -c '%h %u %g %a' /m/from-tmpfs/dir/hello.txt)" = "2 501 20 640"
+test "$(stat -c '%i' /m/from-tmpfs/dir/hello.txt)" = "$(stat -c '%i' /m/from-tmpfs/dir/hello.hard)"
+test "$(readlink /m/from-tmpfs/dir/hello.sym)" = "hello.txt"
+set -- $(sha256sum /m/from-tmpfs/dir/hello.txt)
+test "$1" = "{hello_sha}"
+test "$(stat -c '%u %g %a' /m/from-tmpfs/bin/tool)" = "0 0 755"
+set -- $(sha256sum /m/from-tmpfs/bin/tool)
+test "$1" = "{tool_sha}"
+
+test "$(stat -c '%u %g %a' /m/from-apfs/sub)" = "501 20 750"
+test "$(stat -c '%h %u %g %a' /m/from-apfs/sub/meta.txt)" = "2 501 20 640"
+test "$(stat -c '%i' /m/from-apfs/sub/meta.txt)" = "$(stat -c '%i' /m/from-apfs/sub/meta.hard)"
+test "$(readlink /m/from-apfs/sub/meta.sym)" = "meta.txt"
+set -- $(sha256sum /m/from-apfs/sub/meta.txt)
+test "$1" = "{meta_sha}"
+meta_osx=$(/usr/bin/getfattr --absolute-names -e text -n osx.example /m/from-apfs/sub/meta.txt)
+grep -qx 'osx\\.example="sample-value"' <<EOF
+$meta_osx
+EOF
+meta_flags=$(/usr/bin/getfattr --absolute-names -e hex -n trusted.apfs.archive_flags /m/from-apfs/sub/meta.txt)
+grep -qx 'trusted\\.apfs\\.archive_flags=0x01000000' <<EOF
+$meta_flags
+EOF
+if err=$(/usr/bin/getfattr --absolute-names -n trusted.apfs.archive_flags /m/from-apfs/sub/zero.txt 2>&1); then
+    echo "unexpected archive_flags on zero.txt: $err" >&2
+    exit 1
+fi
+case "$err" in
+    *"No such attribute"*|*"No data available"*) echo "READER-ZERO-ENODATA-OK" ;;
+    *) echo "unexpected zero archive_flags error: $err" >&2; exit 1 ;;
+esac
+
+test "$(stat -c '%u %g %a' /m/from-excl/excl.txt)" = "501 20 644"
+set -- $(sha256sum /m/from-excl/excl.txt)
+test "$1" = "{excl_sha}"
+excl_dump=$(/usr/bin/getfattr --absolute-names -d -m - -e text /m/from-excl/excl.txt)
+grep -qx 'osx\\.example="kept"' <<EOF
+$excl_dump
+EOF
+for forbidden in osx.com.apple.decmpfs osx.com.apple.fs.symlink osx.com.apple.fs.firmlink osx.com.apple.ResourceFork; do
+    if grep -Fq "$forbidden" <<EOF
+$excl_dump
+EOF
+    then
+        echo "excluded xattr present on APFS: $forbidden" >&2
+        exit 1
+    fi
+done
+
+run_tar -C /m -cpf /tmp/readback.tar from-tmpfs from-apfs from-excl
+echo "READER-VERIFY-OK"
+"""
+            t_r0 = time.monotonic()
+            read_out = apfs_vm.volume_job(
+                tools, 'pr1-read-ro', disk, 0, reader_script, log_dir / 'read-ro.log',
+                writable=False, memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS, timeout=ARM64_JOB_TIMEOUT_S,
+            )
+            t_read = time.monotonic() - t_r0
+            self.assertIn('READER-ZERO-ENODATA-OK', read_out)
+            self.assertIn('READER-VERIFY-OK', read_out)
+            sha_after_read = apfs_vm.sha256_file(disk)
+            self.assertEqual(sha_after_read, sha_before_read)
+
+            summary = {
+                'host': platform.platform(),
+                'qemu_version': qemu_ver,
+                'cpus': ARM64_CPUS,
+                'memory_mib': ARM64_MEMORY_MIB,
+                'job_timeout_s': ARM64_JOB_TIMEOUT_S,
+                'disk_mib': ARM64_DISK_MIB,
+                'apfsck_rc': apfsck_res.returncode,
+                'timings_s': {
+                    'mkapfs': round(t_mkapfs, 3),
+                    'write_job': round(t_write, 3),
+                    'apfsck': round(t_apfsck, 3),
+                    'read_ro_job': round(t_read, 3),
+                    'total': round(time.monotonic() - t0, 3),
+                },
+                'disk_sha256': {
+                    'after_write': sha_after_write,
+                    'before_read': sha_before_read,
+                    'after_read': sha_after_read,
+                },
+                'limitations': (
+                    'Synthetic single-volume 128 MiB TCG test only; no real Apple volume, KVM, or full bundle '
+                    'support claimed.'
+                ),
+            }
+            (log_dir / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
 
 
 if __name__ == '__main__':
