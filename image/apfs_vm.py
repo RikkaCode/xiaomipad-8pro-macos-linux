@@ -20,12 +20,24 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE.parent / 'pins/image-tools.lock.toml'
+ARM64_LOCK = HERE.parent / 'pins/arm64-apfs.lock.toml'
+ARM64_GUEST_BINS = {
+    'busybox': 'bin/busybox',
+    'tar': 'usr/bin/tar',
+    'getfattr': 'usr/bin/getfattr',
+    'setfattr': 'usr/bin/setfattr',
+    'ld-linux-aarch64.so.1': 'lib/ld-linux-aarch64.so.1',
+}
+ARM64_GUEST_LIBS = ('libacl.so.1', 'libc.so.6', 'libpcre2-8.so.0', 'libselinux.so.1')
+ARM64_KIT_FILES = frozenset((*ARM64_GUEST_BINS, *ARM64_GUEST_LIBS,
+                             'Image', 'apfs.ko', 'apfsck', 'mkapfs', 'qemu-system-aarch64'))
 OK = 'APFS-JOB-OK'
 
 
@@ -178,6 +190,71 @@ class Local(Tools):
         return self.programs / 'apfsck'
 
 
+def _check_arm64_file(name, path, expected_sha, release):
+    if not path.is_file():
+        raise Failed(f'ARM64 kit missing regular file: {name}')
+    actual = sha256_file(path)
+    if actual != expected_sha:
+        raise Failed(f'ARM64 kit digest mismatch for {name}: got {actual}, expected {expected_sha}')
+    with open(path, 'rb') as stream:
+        head = stream.read(64)
+    if name == 'Image':
+        if len(head) < 64 or head[56:60] != b'ARMd':
+            raise Failed(f'ARM64 kit {name} is not a raw AArch64 Linux Image')
+        return
+    if len(head) < 20 or head[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', head, 18)[0] != 183:
+        raise Failed(f'ARM64 kit {name} is not an AArch64 little-endian ELF64 binary')
+    if name == 'apfs.ko':
+        matches = re.findall(rb'vermagic=([^\x00]+)', path.read_bytes())
+        if len(matches) != 1 or matches[0].split(b' ', 1)[0] != release.encode('ascii'):
+            raise Failed(f'ARM64 kit apfs.ko vermagic does not match {release!r}')
+
+
+class Arm64Tools(Tools):
+    """Opt-in AArch64 TCG APFS tools bound to a fixed offline flat kit directory.
+
+    The caller supplies the fixed, trusted, read-only kit for the full lifetime of this
+    instance. Kit inputs are verified at construction against pins/arm64-apfs.lock.toml,
+    with no host source build or cross-ISA cache; supports a single regular-file synthetic
+    disk only.
+    """
+
+    def __init__(self, work, kit):
+        self.work = Path(work) / 'tools'
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.kit = Path(kit)
+        if not self.kit.is_dir():
+            raise Failed(f'ARM64 kit directory does not exist: {self.kit}')
+        self.lock = tomllib.loads(ARM64_LOCK.read_text())
+        self.release = self.lock['guest']['release']
+        pins = self.lock.get('files', {})
+        if set(pins) != ARM64_KIT_FILES:
+            raise Failed('ARM64 lock file set does not match required 14 kit files')
+        self.files = {}
+        for name in sorted(ARM64_KIT_FILES):
+            path = self.kit / name
+            _check_arm64_file(name, path, pins[name], self.release)
+            self.files[name] = path.resolve()
+
+    def source(self, name):
+        raise Failed('Arm64Tools uses fixed offline kit binaries')
+
+    def kernel(self):
+        return self.files['Image']
+
+    def module(self):
+        return self.files['apfs.ko']
+
+    def mkapfs(self):
+        return self.files['mkapfs']
+
+    def apfsck(self):
+        return self.files['apfsck']
+
+    def qemu(self):
+        return self.files['qemu-system-aarch64']
+
+
 def _binaries():
     """GNU tar and its libraries (busybox's tar keeps neither every owner nor every hard link)."""
     files = {shutil.which('tar')}
@@ -210,22 +287,37 @@ poweroff -f
 
 def initramfs(tools, script, path, binaries=None):
     """BINARIES: {guest path: host program} to add; they may use only the C library tar's own libraries bring."""
+    if isinstance(tools, Arm64Tools) and binaries:
+        raise Failed('Arm64Tools does not allow extra guest binaries')
     root = path.with_suffix('.d')
     if root.exists():
         shutil.rmtree(root)
     for directory in ('bin', 'dev', 'proc', 'sys', 'tmp', 'm', 'usr/bin'):
         (root / directory).mkdir(parents=True, exist_ok=True)
-    busybox = shutil.which('busybox')
-    if not busybox or 'statically linked' not in subprocess.check_output(['file', '-L', busybox], text=True):
-        raise Failed('a static busybox is needed (Debian/Ubuntu: busybox-static)')
-    shutil.copy2(busybox, root / 'bin/busybox')
-    for binary in _binaries():
-        target = root / str(binary).lstrip('/')
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(binary, target)
-    for guest, program in (binaries or {}).items():
-        (root / guest.lstrip('/')).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(program, root / guest.lstrip('/'))
+    if isinstance(tools, Arm64Tools):
+        (root / 'lib').mkdir(exist_ok=True)
+        (root / 'usr/lib/aarch64-linux-gnu').mkdir(parents=True, exist_ok=True)
+        for name, guest in ARM64_GUEST_BINS.items():
+            target = root / guest
+            shutil.copy2(tools.files[name], target)
+            os.chmod(target, 0o755)
+        for name in ARM64_GUEST_LIBS:
+            target = root / 'usr/lib/aarch64-linux-gnu' / name
+            shutil.copy2(tools.files[name], target)
+            os.chmod(target, 0o644)
+        os.symlink('../usr/lib/aarch64-linux-gnu', root / 'lib/aarch64-linux-gnu')
+    else:
+        busybox = shutil.which('busybox')
+        if not busybox or 'statically linked' not in subprocess.check_output(['file', '-L', busybox], text=True):
+            raise Failed('a static busybox is needed (Debian/Ubuntu: busybox-static)')
+        shutil.copy2(busybox, root / 'bin/busybox')
+        for binary in _binaries():
+            target = root / str(binary).lstrip('/')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(binary, target)
+        for guest, program in (binaries or {}).items():
+            (root / guest.lstrip('/')).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(program, root / guest.lstrip('/'))
     shutil.copy2(tools.module(), root / 'apfs.ko')
     (root / 'init').write_text(INIT)
     (root / 'job.sh').write_text(script)
@@ -238,6 +330,36 @@ def initramfs(tools, script, path, binaries=None):
     return path
 
 
+def _guest_command(tools, image, disks, memory_mib, cpus, ranges):
+    if isinstance(tools, Arm64Tools):
+        if ranges is not None:
+            raise Failed('Arm64Tools does not support disk ranges')
+        if len(disks) != 1:
+            raise Failed(f'Arm64Tools supports a single disk, got {len(disks)}')
+        path, writable = disks[0]
+        if not Path(path).is_file():
+            raise Failed(f'guest disks must be regular image files: {path}')
+        filename = str(Path(path).resolve()).replace(',', ',,')
+        return [tools.qemu(), '-machine', 'virt,accel=tcg', '-cpu', 'max', '-m', str(memory_mib), '-smp', str(cpus),
+                '-kernel', tools.kernel(), '-initrd', image, '-append', 'console=ttyAMA0 panic=-1 loglevel=3',
+                '-no-reboot', '-nodefaults', '-nic', 'none', '-no-user-config', '-monitor', 'none',
+                '-display', 'none', '-serial', 'stdio',
+                '-drive', f'id=disk0,file={filename},format=raw,if=none,cache=writeback,aio=threads,'
+                          f'readonly={"off" if writable else "on"},discard=unmap',
+                '-device', 'virtio-blk-pci,drive=disk0,serial=apfs0']
+    command = ['qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', str(memory_mib), '-smp', str(cpus),
+               '-kernel', tools.kernel(), '-initrd', image, '-append', 'console=ttyS0 panic=-1 loglevel=3',
+               '-nographic', '-no-reboot', '-nodefaults', '-serial', 'stdio']
+    for index, (path, writable) in enumerate(disks):
+        if not Path(path).is_file():
+            raise Failed(f'guest disks must be regular image files: {path}')
+        filename = str(Path(path).resolve()).replace(',', ',,')
+        window = (f",offset={ranges[index][0]},size={ranges[index][1]}" if ranges and index in ranges else "")
+        command += ['-drive', f'file={filename},format=raw{window},if=virtio,cache=writeback,aio=threads,'
+                              f'readonly={"off" if writable else "on"},discard=unmap']
+    return command
+
+
 def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, ranges=None, binaries=None):
     """Run SCRIPT with DISKS [(path, writable)] as /dev/vda...; console goes to LOG.
 
@@ -246,19 +368,12 @@ def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, 
     """
     if isinstance(tools, Local):
         return local_job(tools, name, script, disks, log, timeout, ranges)
+    if isinstance(tools, Arm64Tools) and binaries:
+        raise Failed('Arm64Tools does not allow extra guest binaries')
     work = tools.work.parent
     image = initramfs(tools, script, work / f'{name}.initramfs', binaries)
     try:
-        command = ['qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', str(memory_mib), '-smp', str(cpus),
-                   '-kernel', tools.kernel(), '-initrd', image, '-append', 'console=ttyS0 panic=-1 loglevel=3',
-                   '-nographic', '-no-reboot', '-nodefaults', '-serial', 'stdio']
-        for index, (path, writable) in enumerate(disks):
-            if not Path(path).is_file():
-                raise Failed(f'guest disks must be regular image files: {path}')
-            filename = str(Path(path).resolve()).replace(',', ',,')
-            window = (f",offset={ranges[index][0]},size={ranges[index][1]}" if ranges and index in ranges else "")
-            command += ['-drive', f'file={filename},format=raw{window},if=virtio,cache=writeback,aio=threads,'
-                                  f'readonly={"off" if writable else "on"},discard=unmap']
+        command = _guest_command(tools, image, disks, memory_mib, cpus, ranges)
         print(f'helper {name}: ' + ' '.join(f'{Path(p).name}{"" if w else "(ro)"}' for p, w in disks), flush=True)
         with open(log, 'w') as out:
             try:

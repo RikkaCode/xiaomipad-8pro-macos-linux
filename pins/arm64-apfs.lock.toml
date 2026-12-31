@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Opt-in offline AArch64 TCG APFS kit pins (RFC #240 PR 1), separate from pins/image-tools.lock.toml.
+# Build provenance (Ubuntu 26.04 arm64, GCC 15.2.0-16ubuntu1, binutils 2.46-3ubuntu2.2):
+#   apfsprogs (commit 1bd1c1c2 + patches in pins/image-tools.lock.toml):
+#     CFLAGS="-O2 -ffile-prefix-map=...=." LDFLAGS="-static" GIT_COMMIT=1bd1c1c2
+#   linux-apfs-rw apfs.ko (commit 03187127 + original patches in pins/image-tools.lock.toml):
+#     version.h GIT_COMMIT="03187127", KCFLAGS="-ffile-prefix-map=...=.", strip --strip-debug
+#   Distro packages (Ubuntu 26.04 arm64):
+#     qemu-system-arm 1:10.2.1+ds-1ubuntu3.4 (qemu-system-aarch64)
+#     busybox-static 1:1.37.0-7ubuntu1 (busybox), tar 1.35+dfsg-4ubuntu0.5 (tar)
+#     attr 1:2.5.2-4ubuntu0.1 (getfattr, setfattr), libc6 2.43-2ubuntu2.9 (ld-linux-aarch64.so.1, libc.so.6)
+#     libacl1 2.3.2-2 (libacl.so.1), libpcre2-8-0 10.46-1ubuntu0.1 (libpcre2-8.so.0), libselinux1 3.9-4build1 (libselinux.so.1)
+# Kernel and header package digests below record build provenance; runtime verifies the 14 prebuilt files in [files].
+
+[guest]
+release = "7.0.0-56-generic"
+version = "7.0.0-56.56"
+image_deb_sha256 = "02c75c9598a8cb1c7cb8b662ac8fde2cb08a6f47cbb2cdd57372fa00d64f902f"
+headers_deb_sha256 = "de0faa9a2c1ae0e33d2c0ab4256cc6f2053841589042d88847693b1ec2458dab"
+common_headers_deb_sha256 = "8f1c8403525f9c9dfb3de3b2df3c3e7ff457280235b900f5c677a5a231881c5b"
+
+[files]
+"Image" = "fadc03117ca642c868b4aac4727e740b891a6d977b8a8f46d69095ecfa401b5a"
+"apfs.ko" = "f56960aa6dd395d9c4a1bf83d666b625e383cdcde80ff035b6074f785f46c83e"
+"apfsck" = "368ec86a903e6be0761062323dadf17ecfaff707ca79328d1ccb5a506cf0fbad"
+"busybox" = "c2f279d1d5640a0f327890d41cad594c0f059f3fed3f96dd72fdcc4f5e18ec02"
+"getfattr" = "3e67c98a958f46e2c9c5a4f24979135c4a695a563ec7783fca0fc62e0cb6e622"
+"ld-linux-aarch64.so.1" = "736d214ef0724424352cf1fa14868c307276c7f479038ae7ba7584a419f4264d"
+"libacl.so.1" = "f35cfb1ab96ff39dc644797cc8cd6ea256cf4281f9baf78b6c76dfb24677356f"
+"libc.so.6" = "9389e6f3cb0b35e5fb422ea5e668d33c06b730fd46fb0985ed795c3e7bd95a1b"
+"libpcre2-8.so.0" = "e06efbb331b4d8318b032e5822a2b705ff3e00bb8f347ed6589f2044cc0399d0"
+"libselinux.so.1" = "3ab6144838b289eb341b4428f8c193199cf313013ccd7c737dca4b4ff83e6e2e"
+"mkapfs" = "4e6592014fda3b9c643b44a0e6ad7cfcde33e353971e4af98a72c1017f4cc023"
+"qemu-system-aarch64" = "b680f5d9866900882b0e62e13ff0624f3ee70608448fa69737a99ac70638c896"
+"setfattr" = "e5357aa21fd90810a664187e0f052e0abc82bce798f70d6cff7d50d83c8bb98e"
+"tar" = "ff0a339a3bb17840375a821c3ba3bfa8cd8d3361636198ce9b8f12c01b32b043"
