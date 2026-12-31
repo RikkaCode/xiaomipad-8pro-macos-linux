@@ -10,14 +10,21 @@
 #     busybox-static 1:1.37.0-7ubuntu1 (busybox), tar 1.35+dfsg-4ubuntu0.5 (tar)
 #     attr 1:2.5.2-4ubuntu0.1 (getfattr, setfattr), libc6 2.43-2ubuntu2.9 (ld-linux-aarch64.so.1, libc.so.6)
 #     libacl1 2.3.2-2 (libacl.so.1), libpcre2-8-0 10.46-1ubuntu0.1 (libpcre2-8.so.0), libselinux1 3.9-4build1 (libselinux.so.1)
-# Kernel and header package digests below record build provenance; runtime verifies the 14 prebuilt files in [files].
+# Kernel/header packages and config_sha256 below record build provenance only; runtime verifies the 14 files in [files].
+# Offline kernel .config extraction (headers deb; matches linux-modules /boot/config-7.0.0-56-generic, not in image deb):
+#   dpkg-deb --fsys-tarfile linux-headers-7.0.0-56-generic_7.0.0-56.56_arm64.deb \
+#     | tar -xOf - ./usr/src/linux-headers-7.0.0-56-generic/.config | sha256sum
 
 [guest]
 release = "7.0.0-56-generic"
 version = "7.0.0-56.56"
+image_deb = "linux-image-7.0.0-56-generic_7.0.0-56.56_arm64.deb"
 image_deb_sha256 = "02c75c9598a8cb1c7cb8b662ac8fde2cb08a6f47cbb2cdd57372fa00d64f902f"
+headers_deb = "linux-headers-7.0.0-56-generic_7.0.0-56.56_arm64.deb"
 headers_deb_sha256 = "de0faa9a2c1ae0e33d2c0ab4256cc6f2053841589042d88847693b1ec2458dab"
+common_headers_deb = "linux-headers-7.0.0-56_7.0.0-56.56_all.deb"
 common_headers_deb_sha256 = "8f1c8403525f9c9dfb3de3b2df3c3e7ff457280235b900f5c677a5a231881c5b"
+config_sha256 = "1e26ab952c3936690280aaa77da4eee1dc5f57348ffb7b1510748645c0d52e95"
 
 [files]
 "Image" = "fadc03117ca642c868b4aac4727e740b891a6d977b8a8f46d69095ecfa401b5a"

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import platform
+import shutil
 import subprocess
 from types import SimpleNamespace
 from pathlib import Path
@@ -487,11 +488,13 @@ class Arm64ApfsVmTests(unittest.TestCase):
 
             def fake_run(command, stdout, **kwargs):
                 seen['command'] = command
+                seen['timeout'] = kwargs['timeout']
                 stdout.write(apfs_vm.OK + '\n')
                 return subprocess.CompletedProcess(command, 0)
 
             with patch.object(apfs_vm, 'initramfs', fake_initramfs), patch.object(apfs_vm.subprocess, 'run', fake_run):
                 apfs_vm.job(tools, 'x86', 'true', [(disk, True)], root / 'x86.log')
+            self.assertEqual(seen['timeout'], 7200)
             self.assertEqual(seen['command'], [
                 'qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', '4096', '-smp', '4',
                 '-kernel', f'/boot/vmlinuz-{expected_release}', '-initrd', str(root / 'x86.initramfs'),
@@ -602,22 +605,17 @@ class Arm64ApfsVmTests(unittest.TestCase):
                 path.write_bytes(b'cpio')
                 return path
 
-            def run_with(behavior, *, disks=None, ranges=None, binaries=None, writable=False):
+            def run_with(rc=0, output=apfs_vm.OK + '\n', *, timeout_exc=False, disks=None, ranges=None,
+                         binaries=None, writable=False):
                 seen = {}
 
                 def fake_run(command, stdout, **kwargs):
                     seen['command'] = command
                     seen['timeout'] = kwargs['timeout']
-                    if behavior == 'timeout':
+                    if timeout_exc:
                         raise subprocess.TimeoutExpired(command, kwargs['timeout'])
-                    if behavior == 'rc1':
-                        stdout.write('APFS-JOB-FAILED 1\n')
-                        return subprocess.CompletedProcess(command, 1)
-                    if behavior == 'no_ok':
-                        stdout.write('booted without marker\n')
-                        return subprocess.CompletedProcess(command, 0)
-                    stdout.write(apfs_vm.OK + '\n')
-                    return subprocess.CompletedProcess(command, 0)
+                    stdout.write(output)
+                    return subprocess.CompletedProcess(command, rc)
 
                 with patch.object(apfs_vm, 'initramfs', fake_initramfs), patch.object(apfs_vm.subprocess, 'run', fake_run):
                     out = apfs_vm.job(
@@ -629,8 +627,9 @@ class Arm64ApfsVmTests(unittest.TestCase):
 
             for writable, ro_flag in ((True, 'off'), (False, 'on')):
                 with self.subTest(writable=writable):
-                    out, seen = run_with('ok', writable=writable)
+                    out, seen = run_with(writable=writable)
                     self.assertIn(apfs_vm.OK, out)
+                    self.assertEqual(seen['timeout'], 5)
                     self.assertFalse(archive.exists())
                     self.assertEqual(seen['command'], [
                         str((kit / 'qemu-system-aarch64').resolve()), '-machine', 'virt,accel=tcg', '-cpu', 'max',
@@ -643,6 +642,27 @@ class Arm64ApfsVmTests(unittest.TestCase):
                         '-device', 'virtio-blk-pci,drive=disk0,serial=apfs0',
                     ])
 
+            comma_disk = root / 'dir,one/disk,a.img'
+            comma_disk.parent.mkdir()
+            comma_disk.touch()
+            base = str(root.resolve()).replace(',', ',,')
+            _, seen = run_with(disks=[(comma_disk, False)])
+            self.assertEqual(seen['timeout'], 5)
+            self.assertEqual(
+                seen['command'][seen['command'].index('-drive') + 1],
+                f'id=disk0,file={base}/dir,,one/disk,,a.img,format=raw,if=none,cache=writeback,aio=threads,'
+                'readonly=on,discard=unmap',
+            )
+
+            for output in ('job output\r\nAPFS-JOB-OK\r\n', 'job output\nAPFS-JOB-OK\nAPFS-JOB-OK\n'):
+                with self.subTest(accept=output):
+                    out, seen = run_with(0, output)
+                    self.assertIn(apfs_vm.OK, out)
+                    self.assertEqual(seen['timeout'], 5)
+                    self.assertFalse(archive.exists())
+                    if '\r\n' in output:
+                        self.assertIn(b'APFS-JOB-OK\r\n', (root / 'arm64.log').read_bytes())
+
             faults = [
                 ('zero_disks', dict(disks=[]), 'single disk'),
                 ('two_disks', dict(disks=[(disk, True), (disk, False)]), 'single disk'),
@@ -653,15 +673,27 @@ class Arm64ApfsVmTests(unittest.TestCase):
             for label, kwargs, pattern in faults:
                 with self.subTest(fault=label):
                     with self.assertRaisesRegex(apfs_vm.Failed, pattern):
-                        run_with('ok', **kwargs)
+                        run_with(**kwargs)
                     self.assertFalse(archive.exists())
 
-            for behavior, pattern in (('rc1', 'helper arm64 failed'), ('no_ok', 'helper arm64 failed'),
-                                      ('timeout', 'no result in 5 s')):
-                with self.subTest(behavior=behavior):
-                    with self.assertRaisesRegex(apfs_vm.Failed, pattern):
-                        run_with(behavior)
+            for rc, output in (
+                (1, 'APFS-JOB-OK\n'), (1, 'APFS-JOB-FAILED 1\n'),
+                (0, 'booted without marker\n'), (0, 'prefix APFS-JOB-OK suffix\n'),
+                (0, 'xAPFS-JOB-OK\n'), (0, ' APFS-JOB-OK\n'),
+                (0, 'APFS-JOB-OKx\n'), (0, 'APFS-JOB-OK \n'),
+                (0, 'APFS-JOB-FAILED 1\nAPFS-JOB-OK\n'), (0, 'APFS-JOB-OK\nAPFS-JOB-FAILED 1\n'),
+                (0, 'APFS-JOB-FAILED insmod\nAPFS-JOB-OK\n'), (0, 'APFS-JOB-OK\nAPFS-JOB-FAILED insmod\n'),
+                (0, 'APFS-JOB-FAILED\n'), (0, 'APFS-JOB-FAILED\nAPFS-JOB-OK\n'),
+                (0, 'APFS-JOB-OK\nAPFS-JOB-FAILED\n'),
+            ):
+                with self.subTest(rc=rc, output=output):
+                    with self.assertRaisesRegex(apfs_vm.Failed, 'helper arm64 failed'):
+                        run_with(rc, output)
                     self.assertFalse(archive.exists())
+            with self.subTest(reject='timeout'):
+                with self.assertRaisesRegex(apfs_vm.Failed, 'no result in 5 s'):
+                    run_with(timeout_exc=True)
+                self.assertFalse(archive.exists())
 
             # Common volume_job protocol works unchanged for single disk and rejects ranges/multi-disk inputs.
             def fake_ok_run(command, stdout, **kwargs):
@@ -703,6 +735,163 @@ class Arm64ApfsVmTests(unittest.TestCase):
                 fallback = _arm64_log_dir(fallback_tmp)
                 self.assertEqual(fallback, fallback_tmp / 'logs')
                 self.assertTrue(fallback.is_dir())
+
+    def test_initramfs_cleanup_and_publish_semantics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kit, lock = _write_arm64_kit(root)
+            with patch.object(apfs_vm, 'ARM64_LOCK', lock):
+                arm_tools = apfs_vm.Arm64Tools(root / 'work', kit)
+
+            out_dir = root / 'out'
+            sentinel = out_dir / 'sample.d/sentinel'
+            sentinel.parent.mkdir(parents=True)
+            sentinel.write_bytes(b'do-not-delete')
+            archive, fresh = out_dir / 'sample.initramfs', out_dir / 'fresh.initramfs'
+
+            def assert_clean(expected_names):
+                self.assertEqual({p.name for p in out_dir.iterdir()}, expected_names)
+                self.assertEqual(sentinel.read_bytes(), b'do-not-delete')
+
+            for payload in (b'cpio-v1', b'cpio-v2'):
+                def ok_cpio(cmd, stdout, data=payload, **_):
+                    stdout.write(data)
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with patch.object(apfs_vm.subprocess, 'check_output', return_value=b'.\0'), \
+                     patch.object(apfs_vm.subprocess, 'run', ok_cpio):
+                    self.assertEqual(apfs_vm.initramfs(arm_tools, 'echo ok\n', archive), archive)
+                self.assertEqual(archive.read_bytes(), payload)
+                assert_clean({'sample.d', 'sample.initramfs'})
+
+            real_copy2 = shutil.copy2
+
+            def fail_copy2(src, dst, *args, **kwargs):
+                fail_copy2.n += 1
+                if fail_copy2.n == 3:
+                    raise OSError('injected copy2 failure')
+                return real_copy2(src, dst, *args, **kwargs)
+
+            def fail_cpio(exc):
+                def run(cmd, stdout, **_):
+                    stdout.write(b'partial-cpio-data')
+                    stdout.flush()
+                    raise exc
+                return run
+
+            cases = [
+                ('copy2', fresh, OSError, patch.object(apfs_vm.shutil, 'copy2', fail_copy2)),
+                ('find', archive, subprocess.CalledProcessError,
+                 patch.object(apfs_vm.subprocess, 'check_output', side_effect=subprocess.CalledProcessError(1, ['find']))),
+                ('cpio_fresh', fresh, subprocess.CalledProcessError,
+                 patch.object(apfs_vm.subprocess, 'run', fail_cpio(subprocess.CalledProcessError(2, ['cpio'])))),
+                ('cpio_existing', archive, subprocess.CalledProcessError,
+                 patch.object(apfs_vm.subprocess, 'run', fail_cpio(subprocess.CalledProcessError(2, ['cpio'])))),
+                ('cpio_interrupt', fresh, KeyboardInterrupt,
+                 patch.object(apfs_vm.subprocess, 'run', fail_cpio(KeyboardInterrupt()))),
+            ]
+            for label, target, exc_type, ctx in cases:
+                with self.subTest(case=label):
+                    fail_copy2.n = 0
+                    with patch.object(apfs_vm.subprocess, 'check_output', return_value=b'.\0'), ctx:
+                        with self.assertRaises(exc_type):
+                            apfs_vm.initramfs(arm_tools, 'echo fail\n', target)
+                    self.assertFalse(fresh.exists())
+                    self.assertEqual(archive.read_bytes(), b'cpio-v2')
+                    assert_clean({'sample.d', 'sample.initramfs'})
+
+    def test_real_arm64_lock_schema_digests_and_provenance(self):
+        self.assertEqual(apfs_vm.ARM64_LOCK, REPO / 'pins/arm64-apfs.lock.toml')
+        lock = tomllib.loads(apfs_vm.ARM64_LOCK.read_text())
+        expected = {
+            'Image', 'apfs.ko', 'apfsck', 'busybox', 'getfattr', 'ld-linux-aarch64.so.1',
+            'libacl.so.1', 'libc.so.6', 'libpcre2-8.so.0', 'libselinux.so.1',
+            'mkapfs', 'qemu-system-aarch64', 'setfattr', 'tar',
+        }
+        self.assertEqual(apfs_vm.ARM64_KIT_FILES, expected)
+        self.assertEqual(set(lock['files']), expected)
+        for name, digest in lock['files'].items():
+            self.assertRegex(digest, r'^[0-9a-f]{64}$', msg=name)
+
+        guest = lock['guest']
+        self.assertEqual((guest['release'], guest['version']), ('7.0.0-56-generic', '7.0.0-56.56'))
+        self.assertEqual(
+            (guest['image_deb'], guest['headers_deb'], guest['common_headers_deb']),
+            ('linux-image-7.0.0-56-generic_7.0.0-56.56_arm64.deb',
+             'linux-headers-7.0.0-56-generic_7.0.0-56.56_arm64.deb',
+             'linux-headers-7.0.0-56_7.0.0-56.56_all.deb'),
+        )
+        self.assertEqual(guest['config_sha256'], '1e26ab952c3936690280aaa77da4eee1dc5f57348ffb7b1510748645c0d52e95')
+        for key in ('image_deb_sha256', 'headers_deb_sha256', 'common_headers_deb_sha256', 'config_sha256'):
+            self.assertRegex(guest[key], r'^[0-9a-f]{64}$', msg=key)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp) / 'kit'
+            kit.mkdir()
+            (kit / 'Image').write_bytes(_fake_arm64_image())
+            with self.assertRaisesRegex(apfs_vm.Failed, f"digest mismatch for Image:.*expected {lock['files']['Image']}"):
+                apfs_vm.Arm64Tools(Path(tmp) / 'work', kit)
+
+    def test_arm64_integration_apfsck_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kit, lock = _write_arm64_kit(root)
+            for mode in ('timeout', 'nonzero', 'success'):
+                with self.subTest(mode=mode):
+                    logs_parent = root / f'logs-{mode}'
+                    events, seen = [], {}
+
+                    def fake_run(cmd, **kwargs):
+                        exe = Path(cmd[0]).name
+                        events.append(exe)
+                        if exe == 'mkapfs':
+                            seen['disk'] = cmd[-1]
+                            return subprocess.CompletedProcess(cmd, 0, stdout='mkapfs ok\n', stderr='')
+                        if exe == 'apfsck':
+                            seen['apfsck'] = (cmd, kwargs.get('timeout'))
+                            if mode == 'timeout':
+                                kwargs['stdout'].write('checking...\n')
+                                raise subprocess.TimeoutExpired(cmd, kwargs['timeout'])
+                            kwargs['stdout'].write('corrupt container\n' if mode == 'nonzero' else 'container clean\n')
+                            return subprocess.CompletedProcess(cmd, 1 if mode == 'nonzero' else 0)
+                        raise AssertionError(f'unexpected subprocess.run: {cmd}')
+
+                    def fake_volume_job(_tools, name, *args, **kwargs):
+                        events.append(name)
+                        return {
+                            'pr1-write': 'WRITER-ZERO-ENODATA-OK\nAPFS-JOB-OK\n',
+                            'pr1-read-ro': 'READER-ZERO-ENODATA-OK\nREADER-VERIFY-OK\nAPFS-JOB-OK\n',
+                        }[name]
+
+                    case = Arm64ApfsIntegrationTests('test_arm64_tcg_apfs_roundtrip')
+                    with patch.dict(os.environ, {'APFS_ARM64_KIT': str(kit), 'APFS_ARM64_LOGS': str(logs_parent)}), \
+                         patch.object(apfs_vm, 'ARM64_LOCK', lock), \
+                         patch.object(sys.modules[__name__], 'ARM64_DISK_MIB', 1), \
+                         patch.object(subprocess, 'check_output', return_value='QEMU emulator version 10.2.1\n'), \
+                         patch.object(subprocess, 'run', fake_run), \
+                         patch.object(apfs_vm, 'volume_job', fake_volume_job):
+                        if mode == 'timeout':
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                case.test_arm64_tcg_apfs_roundtrip()
+                        elif mode == 'nonzero':
+                            with self.assertRaisesRegex(AssertionError, 'corrupt container'):
+                                case.test_arm64_tcg_apfs_roundtrip()
+                        else:
+                            case.test_arm64_tcg_apfs_roundtrip()
+
+                    self.assertEqual(seen['apfsck'], ([str((kit / 'apfsck').resolve()), seen['disk']], 600))
+                    self.assertEqual(Path(seen['disk']).name, 'apfs-sample.img')
+                    log_dir, = logs_parent.glob('apfs-*')
+                    apfsck_text = (log_dir / 'apfsck.log').read_text()
+                    if mode == 'success':
+                        self.assertEqual(events, ['mkapfs', 'pr1-write', 'apfsck', 'pr1-read-ro'])
+                        self.assertIn('[apfsck rc=0]', apfsck_text)
+                        self.assertEqual(json.loads((log_dir / 'summary.json').read_text())['apfsck_rc'], 0)
+                    else:
+                        self.assertEqual(events, ['mkapfs', 'pr1-write', 'apfsck'])
+                        self.assertFalse((log_dir / 'summary.json').exists())
+                        expected_tag = '[apfsck timeout after 600 s]' if mode == 'timeout' else '[apfsck rc=1]'
+                        self.assertIn(expected_tag, apfsck_text)
 
 
 def _arm64_log_dir(tmp):
@@ -850,16 +1039,21 @@ sync
             self.assertIn('WRITER-ZERO-ENODATA-OK', write_out)
             sha_after_write = apfs_vm.sha256_file(disk)
 
-            t_ck0 = time.monotonic()
+            t_c0 = time.monotonic()
             apfsck_log = log_dir / 'apfsck.log'
             with apfsck_log.open('w') as log:
-                apfsck_res = subprocess.run(
-                    [str(tools.apfsck()), str(disk)],
-                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=ARM64_JOB_TIMEOUT_S,
-                )
+                try:
+                    apfsck_res = subprocess.run(
+                        [str(tools.apfsck()), str(disk)],
+                        stdout=log, stderr=subprocess.STDOUT, check=False, timeout=ARM64_JOB_TIMEOUT_S,
+                    )
+                except subprocess.TimeoutExpired:
+                    log.write(f'\n[apfsck timeout after {ARM64_JOB_TIMEOUT_S} s]\n')
+                    raise
                 log.write(f'\n[apfsck rc={apfsck_res.returncode}]\n')
-            t_apfsck = time.monotonic() - t_ck0
+            t_apfsck = time.monotonic() - t_c0
             self.assertEqual(apfsck_res.returncode, 0, apfsck_log.read_text(errors='replace'))
+            apfsck_rc = apfsck_res.returncode
             sha_before_read = apfs_vm.sha256_file(disk)
             self.assertEqual(sha_before_read, sha_after_write)
 
@@ -942,7 +1136,7 @@ echo "READER-VERIFY-OK"
                 'memory_mib': ARM64_MEMORY_MIB,
                 'job_timeout_s': ARM64_JOB_TIMEOUT_S,
                 'disk_mib': ARM64_DISK_MIB,
-                'apfsck_rc': apfsck_res.returncode,
+                'apfsck_rc': apfsck_rc,
                 'timings_s': {
                     'mkapfs': round(t_mkapfs, 3),
                     'write_job': round(t_write, 3),
