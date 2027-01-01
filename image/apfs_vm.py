@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -39,6 +40,9 @@ ARM64_GUEST_BINS = {
 ARM64_GUEST_LIBS = ('libacl.so.1', 'libc.so.6', 'libpcre2-8.so.0', 'libselinux.so.1')
 ARM64_KIT_FILES = frozenset((*ARM64_GUEST_BINS, *ARM64_GUEST_LIBS,
                              'Image', 'apfs.ko', 'apfsck', 'mkapfs', 'qemu-system-aarch64'))
+ARM64_APFSCK_GUEST = '/usr/bin/apfsck'
+# 512-byte sector unit: matches system_disk.SECTOR (GPT) and Linux /sys/block/<dev>/size.
+SECTOR = 512
 OK = 'APFS-JOB-OK'
 
 
@@ -256,6 +260,142 @@ class Arm64Tools(Tools):
         return self.files['qemu-system-aarch64']
 
 
+class Arm64VolumeTools(Arm64Tools):
+    """Opt-in AArch64 TCG APFS tools for bounded multi-disk synthetic volume jobs.
+
+    Requires a trusted, immutable kit for the instance lifetime and dedicated, disjoint,
+    caller-owned, stable regular-file disk and work/log paths throughout each job;
+    preventing collisions across unrelated concurrent jobs remains the caller's
+    responsibility. Supports 1-3 regular-file disks (at most one writable, non-aliased;
+    read-only disk reuse is allowed), optional 512-byte-aligned byte-range windows
+    checked against disk size (guest checks window sizes only), and the verified kit
+    /usr/bin/apfsck as the only extra guest binary (with two read-only non-overlapping
+    windows on the same disk). Production iSC builds require running under `unshare -r`.
+    """
+
+    def __init__(self, work, kit):
+        super().__init__(work, kit)
+        self._kit_paths = frozenset(self.files.values())
+        self._kit_inodes = frozenset((st.st_dev, st.st_ino) for st in (os.stat(p) for p in self._kit_paths))
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_arm64_volume_disks(disks, ranges):
+    if not isinstance(disks, (tuple, list)):
+        raise Failed('Arm64VolumeTools disks must be a sequence of (path, writable) pairs')
+    # At most 3 disks: build_volumes.cryptexes attaches container + App cryptex + OS cryptex.
+    if not 1 <= len(disks) <= 3:
+        raise Failed(f'Arm64VolumeTools supports 1-3 disks, got {len(disks)}')
+    validated = []
+    for entry in disks:
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            raise Failed(f'Arm64VolumeTools invalid disk entry: {entry!r}')
+        path, writable = entry
+        if not isinstance(writable, bool):
+            raise Failed(f'Arm64VolumeTools disk writable flag must be bool: {writable!r}')
+        try:
+            resolved = Path(path).resolve(strict=True)
+            st = os.stat(resolved)
+        except (OSError, TypeError):
+            raise Failed(f'guest disks must be regular image files: {path}')
+        if not stat.S_ISREG(st.st_mode):
+            raise Failed(f'guest disks must be regular image files: {path}')
+        validated.append((resolved, writable, st))
+    inodes = [(st.st_dev, st.st_ino) for _, _, st in validated]
+    writable_inodes = [inode for (_, writable, _), inode in zip(validated, inodes) if writable]
+    if len(writable_inodes) > 1:
+        raise Failed(f'Arm64VolumeTools allows at most one writable disk, got {len(writable_inodes)}')
+    if writable_inodes and inodes.count(writable_inodes[0]) > 1:
+        raise Failed('Arm64VolumeTools rejects aliased writable disk')
+    checked_ranges = {}
+    if ranges is not None:
+        if not isinstance(ranges, dict):
+            raise Failed('Arm64VolumeTools disk ranges must be a mapping')
+        for index, window in ranges.items():
+            if not _is_int(index) or not 0 <= index < len(validated):
+                raise Failed(f'Arm64VolumeTools invalid range disk index: {index!r}')
+            if not isinstance(window, (tuple, list)) or len(window) != 2:
+                raise Failed(f'Arm64VolumeTools invalid range for disk {index}: {window!r}')
+            offset, size = window
+            if not (_is_int(offset) and _is_int(size)):
+                raise Failed(f'Arm64VolumeTools range offset/size must be integers: {window!r}')
+            if offset < 0 or size <= 0 or offset % SECTOR or size % SECTOR:
+                raise Failed(f'Arm64VolumeTools range must be {SECTOR}-byte aligned and positive: {window!r}')
+            if offset + size > validated[index][2].st_size:
+                raise Failed(f'Arm64VolumeTools range exceeds disk size for disk {index}: {window!r}')
+            checked_ranges[index] = (offset, size)
+    return validated, checked_ranges
+
+
+def _validate_arm64_volume_binaries(tools, binaries, validated=None, checked_ranges=None):
+    if not binaries:
+        return False
+    if not isinstance(binaries, dict) or list(binaries) != [ARM64_APFSCK_GUEST]:
+        raise Failed('Arm64VolumeTools allows only /usr/bin/apfsck as extra guest binary')
+    source = binaries[ARM64_APFSCK_GUEST]
+    if not isinstance(source, Path) or source != tools.apfsck():
+        raise Failed('Arm64VolumeTools extra guest binary must be the verified kit apfsck')
+    if validated is not None:
+        if len(validated) != 2 or any(w for _, w, _ in validated):
+            raise Failed('Arm64VolumeTools apfsck requires two read-only disk windows')
+        if (validated[0][2].st_dev, validated[0][2].st_ino) != (validated[1][2].st_dev, validated[1][2].st_ino):
+            raise Failed('Arm64VolumeTools apfsck windows must reference the same disk')
+        if set(checked_ranges) != {0, 1}:
+            raise Failed('Arm64VolumeTools apfsck requires explicit ranges for both disks')
+        (off0, sz0), (off1, sz1) = checked_ranges[0], checked_ranges[1]
+        if off0 + sz0 > off1 and off1 + sz1 > off0:
+            raise Failed('Arm64VolumeTools apfsck windows must be distinct and nonoverlapping')
+    return True
+
+
+def _path_identity(path, label):
+    try:
+        resolved = Path(path).resolve(strict=False)
+    except (OSError, RuntimeError, TypeError):
+        raise Failed(f'Arm64VolumeTools invalid {label} path: {path!r}')
+    try:
+        st = os.stat(resolved)
+        inode = (st.st_dev, st.st_ino)
+    except FileNotFoundError:
+        inode = None
+    except OSError:
+        raise Failed(f'Arm64VolumeTools invalid {label} path: {path!r}')
+    return resolved, inode
+
+
+def _validate_arm64_volume_paths(tools, validated, image_path, log_path):
+    disk_paths = {resolved for resolved, _, _ in validated}
+    disk_inodes = {(st.st_dev, st.st_ino) for _, _, st in validated}
+    for resolved, writable, st in validated:
+        if writable and (resolved in tools._kit_paths or (st.st_dev, st.st_ino) in tools._kit_inodes):
+            raise Failed(f'Arm64VolumeTools writable disk aliases pinned kit file: {resolved}')
+    image_resolved, image_inode = _path_identity(image_path, 'initramfs')
+    log_resolved, log_inode = _path_identity(log_path, 'log')
+    if image_resolved == log_resolved or (image_inode is not None and image_inode == log_inode):
+        raise Failed(f'Arm64VolumeTools log aliases initramfs path: {log_path}')
+    for label, resolved, inode in (('initramfs', image_resolved, image_inode), ('log', log_resolved, log_inode)):
+        if resolved in disk_paths or (inode is not None and inode in disk_inodes):
+            raise Failed(f'Arm64VolumeTools {label} path aliases attached disk: {resolved}')
+        if resolved in tools._kit_paths or (inode is not None and inode in tools._kit_inodes):
+            raise Failed(f'Arm64VolumeTools {label} path aliases pinned kit file: {resolved}')
+
+
+def _arm64_volume_disk_guard(validated, checked_ranges):
+    lines = []
+    for index, (_, writable, _) in enumerate(validated):
+        dev = f'vd{chr(ord("a") + index)}'
+        ro = '0' if writable else '1'
+        lines.append(f'[ "$(cat /sys/block/{dev}/serial)" = apfs{index} ] || {{ echo "disk mismatch: {dev} serial"; exit 1; }}')
+        lines.append(f'[ "$(cat /sys/block/{dev}/ro)" = {ro} ] || {{ echo "disk mismatch: {dev} ro"; exit 1; }}')
+        if index in checked_ranges:
+            sectors = checked_ranges[index][1] // SECTOR
+            lines.append(f'[ "$(cat /sys/block/{dev}/size)" = {sectors} ] || {{ echo "disk mismatch: {dev} size"; exit 1; }}')
+    return '\n'.join(lines) + '\n'
+
+
 def _binaries():
     """GNU tar and its libraries (busybox's tar keeps neither every owner nor every hard link)."""
     files = {shutil.which('tar')}
@@ -288,7 +428,9 @@ poweroff -f
 
 def initramfs(tools, script, path, binaries=None):
     """BINARIES: {guest path: host program} to add; they may use only the C library tar's own libraries bring."""
-    if isinstance(tools, Arm64Tools) and binaries:
+    if isinstance(tools, Arm64VolumeTools):
+        _validate_arm64_volume_binaries(tools, binaries)
+    elif isinstance(tools, Arm64Tools) and binaries:
         raise Failed('Arm64Tools does not allow extra guest binaries')
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -314,6 +456,10 @@ def _build_initramfs(tools, script, root, archive, binaries):
             shutil.copy2(tools.files[name], target)
             os.chmod(target, 0o644)
         os.symlink('../usr/lib/aarch64-linux-gnu', root / 'lib/aarch64-linux-gnu')
+        for guest, program in (binaries or {}).items():
+            target = root / guest.lstrip('/')
+            shutil.copy2(program, target)
+            os.chmod(target, 0o755)
     else:
         busybox = shutil.which('busybox')
         if not busybox or 'statically linked' not in subprocess.check_output(['file', '-L', busybox], text=True):
@@ -336,7 +482,26 @@ def _build_initramfs(tools, script, root, archive, binaries):
                        stdout=out, check=True)
 
 
+def _arm64_guest_command(tools, image, drives, memory_mib, cpus, ranges=None):
+    command = [tools.qemu(), '-machine', 'virt,accel=tcg', '-cpu', 'max', '-m', str(memory_mib), '-smp', str(cpus),
+               '-kernel', tools.kernel(), '-initrd', image, '-append', 'console=ttyAMA0 panic=-1 loglevel=3',
+               '-no-reboot', '-nodefaults', '-nic', 'none', '-no-user-config', '-monitor', 'none',
+               '-display', 'none', '-serial', 'stdio']
+    for index, (resolved, writable) in enumerate(drives):
+        filename = str(resolved).replace(',', ',,')
+        window = f',offset={ranges[index][0]},size={ranges[index][1]}' if ranges and index in ranges else ''
+        command += [
+            '-drive', f'id=disk{index},file={filename},format=raw{window},if=none,cache=writeback,aio=threads,'
+                      f'readonly={"off" if writable else "on"},discard=unmap',
+            '-device', f'virtio-blk-pci,drive=disk{index},serial=apfs{index}',
+        ]
+    return command
+
+
 def _guest_command(tools, image, disks, memory_mib, cpus, ranges):
+    if isinstance(tools, Arm64VolumeTools):
+        # Precondition: job() already validated and normalized disks and ranges.
+        return _arm64_guest_command(tools, image, disks, memory_mib, cpus, ranges)
     if isinstance(tools, Arm64Tools):
         if ranges is not None:
             raise Failed('Arm64Tools does not support disk ranges')
@@ -345,14 +510,7 @@ def _guest_command(tools, image, disks, memory_mib, cpus, ranges):
         path, writable = disks[0]
         if not Path(path).is_file():
             raise Failed(f'guest disks must be regular image files: {path}')
-        filename = str(Path(path).resolve()).replace(',', ',,')
-        return [tools.qemu(), '-machine', 'virt,accel=tcg', '-cpu', 'max', '-m', str(memory_mib), '-smp', str(cpus),
-                '-kernel', tools.kernel(), '-initrd', image, '-append', 'console=ttyAMA0 panic=-1 loglevel=3',
-                '-no-reboot', '-nodefaults', '-nic', 'none', '-no-user-config', '-monitor', 'none',
-                '-display', 'none', '-serial', 'stdio',
-                '-drive', f'id=disk0,file={filename},format=raw,if=none,cache=writeback,aio=threads,'
-                          f'readonly={"off" if writable else "on"},discard=unmap',
-                '-device', 'virtio-blk-pci,drive=disk0,serial=apfs0']
+        return _arm64_guest_command(tools, image, [(Path(path).resolve(), writable)], memory_mib, cpus)
     command = ['qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', str(memory_mib), '-smp', str(cpus),
                '-kernel', tools.kernel(), '-initrd', image, '-append', 'console=ttyS0 panic=-1 loglevel=3',
                '-nographic', '-no-reboot', '-nodefaults', '-serial', 'stdio']
@@ -369,15 +527,24 @@ def _guest_command(tools, image, disks, memory_mib, cpus, ranges):
 def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, ranges=None, binaries=None):
     """Run SCRIPT with DISKS [(path, writable)] as /dev/vda...; console goes to LOG.
 
-    RANGES optionally maps a disk index to an (offset, size) byte window. BINARIES as for initramfs: a script runs them by the
-    path they have on the host. TOOLS decides where: a Tools runs a guest, a Local this Linux.
+    RANGES optionally maps a disk index to an (offset, size) byte window. BINARIES maps {guest path: host executable} as for
+    initramfs (Arm64VolumeTools allows only its verified kit checker fixed at /usr/bin/apfsck). TOOLS decides where: a Tools
+    runs a guest, a Local this Linux.
     """
     if isinstance(tools, Local):
         return local_job(tools, name, script, disks, log, timeout, ranges)
-    if isinstance(tools, Arm64Tools) and binaries:
-        raise Failed('Arm64Tools does not allow extra guest binaries')
     work = tools.work.parent
-    image = initramfs(tools, script, work / f'{name}.initramfs', binaries)
+    image_path = work / f'{name}.initramfs'
+    if isinstance(tools, Arm64VolumeTools):
+        validated, checked_ranges = _validate_arm64_volume_disks(disks, ranges)
+        _validate_arm64_volume_binaries(tools, binaries, validated, checked_ranges)
+        _validate_arm64_volume_paths(tools, validated, image_path, log)
+        script = _arm64_volume_disk_guard(validated, checked_ranges) + script
+        disks = [(resolved, writable) for resolved, writable, _ in validated]
+        ranges = checked_ranges
+    elif isinstance(tools, Arm64Tools) and binaries:
+        raise Failed('Arm64Tools does not allow extra guest binaries')
+    image = initramfs(tools, script, image_path, binaries)
     try:
         command = _guest_command(tools, image, disks, memory_mib, cpus, ranges)
         print(f'helper {name}: ' + ' '.join(f'{Path(p).name}{"" if w else "(ro)"}' for p, w in disks), flush=True)

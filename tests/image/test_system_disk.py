@@ -6,6 +6,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -1155,6 +1156,641 @@ echo "READER-VERIFY-OK"
                 ),
             }
             (log_dir / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+
+
+class Arm64VolumeToolsTests(unittest.TestCase):
+    def _make_tools(self, root):
+        kit, lock = _write_arm64_kit(root)
+        with patch.object(apfs_vm, 'ARM64_LOCK', lock):
+            return apfs_vm.Arm64VolumeTools(root / 'work', kit), kit
+
+    def test_arm64_volume_tools_drives_ranges_aliases_and_binaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, kit = self._make_tools(root)
+            self.assertIsInstance(tools, apfs_vm.Arm64Tools)
+            d = [root / f'd{i}.img' for i in range(4)]
+            comma, hard = root / 'disk,1.img', root / 'd0-hard.img'
+            for p in (*d, comma):
+                p.write_bytes(bytes(16384))
+            os.link(d[0], hard)
+            archive = root / 'work/vol.initramfs'
+            def fake_init(_t, _s, p, _b):
+                p.write_bytes(b'cpio')
+                return p
+
+            def run_job(spec, *, ranges=None, binaries=None, rc=0, output=apfs_vm.OK + '\n', timeout_exc=False):
+                seen = {}
+
+                def fake_run(cmd, stdout, **kw):
+                    seen['cmd'] = cmd
+                    seen['timeout'] = kw['timeout']
+                    if timeout_exc:
+                        raise subprocess.TimeoutExpired(cmd, kw['timeout'])
+                    stdout.write(output)
+                    return subprocess.CompletedProcess(cmd, rc)
+
+                with patch.object(apfs_vm, 'initramfs', fake_init), patch.object(apfs_vm.subprocess, 'run', fake_run):
+                    try:
+                        out = apfs_vm.job(tools, 'vol', 'true\n', spec, root / 'vol.log',
+                                          memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS, timeout=5,
+                                          ranges=ranges, binaries=binaries)
+                    finally:
+                        if 'timeout' in seen:
+                            self.assertEqual(seen['timeout'], 5)
+                return out, seen['cmd']
+
+            # 3 disks (RW, RO, RO), window on disk 0, comma-escaped path on disk 1, ordered virtio-blk-pci serials.
+            out, cmd = run_job([(d[0], True), (comma, False), (d[2], False)], ranges={0: (4096, 8192)})
+            self.assertTrue(apfs_vm.OK in out and not archive.exists() and cmd[cmd.index('-nic') + 1] == 'none')
+            drives = [cmd[i + 1] for i, a in enumerate(cmd) if a == '-drive']
+            devs = [cmd[i + 1] for i, a in enumerate(cmd) if a == '-device']
+            self.assertEqual((len(drives), len(devs)), (3, 3))
+            self.assertTrue(all(s in drives[0] for s in ('readonly=off', 'offset=4096', 'size=8192')))
+            self.assertTrue('readonly=on' in drives[1] and str(comma.resolve()).replace(',', ',,') in drives[1])
+            self.assertIn('readonly=on', drives[2])
+            for i, dev in enumerate(devs):
+                self.assertTrue('virtio-blk-pci' in dev and f'serial=apfs{i}' in dev)
+
+            # Writable in non-primary position (preferences vdb) and two RO windows on same disk + verified apfsck.
+            _, cmd_p = run_job([(d[0], False), (d[1], True)])
+            pd = [cmd_p[i + 1] for i, a in enumerate(cmd_p) if a == '-drive']
+            self.assertTrue('readonly=on' in pd[0] and 'readonly=off' in pd[1])
+            apfsck_bin = {'/usr/bin/apfsck': tools.apfsck()}
+            for second in (d[0], hard):
+                with self.subTest(apfsck_second=second.name):
+                    _, cmd_ck = run_job([(d[0], False), (second, False)], ranges={0: (0, 4096), 1: (4096, 8192)}, binaries=apfsck_bin)
+                    ckd = [cmd_ck[i + 1] for i, a in enumerate(cmd_ck) if a == '-drive']
+                    self.assertTrue(len(ckd) == 2 and all('readonly=on' in x for x in ckd))
+                    self.assertTrue(all(s in ckd[0] for s in ('offset=0', 'size=4096'))
+                                    and all(s in ckd[1] for s in ('offset=4096', 'size=8192', str(second.resolve()))))
+
+            # volume_job protocol: cryptexes (window + 2 RO inputs) and preferences (RO primary + output vdb).
+            def ok_run(c, stdout, **kw):
+                stdout.write(apfs_vm.OK + '\n')
+                return subprocess.CompletedProcess(c, 0)
+            with patch.object(apfs_vm, 'initramfs', fake_init), patch.object(apfs_vm.subprocess, 'run', ok_run):
+                self.assertIn(apfs_vm.OK, apfs_vm.volume_job(
+                    tools, 'cryptex', (d[0], 4096, 8192), 2, 'true', root / 'c.log',
+                    inputs={'app': (d[1], 'apfs'), 'os': (d[2], 'apfs')}))
+                self.assertIn(apfs_vm.OK, apfs_vm.volume_job(
+                    tools, 'pref', d[0], 0, 'true', root / 'p.log', inputs={'out': (d[1], 'output')}, writable=False))
+
+            ro2, w2 = [(d[0], False), (d[0], False)], {0: (0, 4096), 1: (4096, 4096)}
+            expected_msg = {'bin_rw': 'two read-only disk windows', 'bin_2disk': 'same disk'}
+            for label, spec, rng, bins in (
+                ('zero', [], None, None), ('four', [(x, False) for x in d], None, None),
+                ('non_seq', d[0], None, None), ('bad_entry_short', [(d[0],)], None, None),
+                ('bad_entry_long', [(d[0], False, 'extra')], None, None),
+                ('bad_entry_str', [str(d[0])], None, None),
+                ('writable_str', [(d[0], 'false')], None, None), ('writable_int', [(d[0], 0)], None, None),
+                ('non_reg', [(root, False)], None, None), ('two_rw', [(d[0], True), (d[1], True)], None, None),
+                ('same_rw', [(d[0], True), (d[0], False)], None, None),
+                ('hard_rw0', [(d[0], True), (hard, False)], None, None), ('hard_rw1', [(d[0], False), (hard, True)], None, None),
+                ('rng_neg_i', [(d[0], False)], {-1: (0, 512)}, None), ('rng_oob_i', [(d[0], False)], {1: (0, 512)}, None),
+                ('rng_bool_i', [(d[0], False)], {True: (0, 512)}, None), ('rng_bool_o', [(d[0], False)], {0: (True, 512)}, None),
+                ('rng_bool_s', [(d[0], False)], {0: (0, True)}, None), ('rng_str', [(d[0], False)], {0: ('0', 512)}, None),
+                ('rng_neg_o', [(d[0], False)], {0: (-512, 512)}, None), ('rng_zero_s', [(d[0], False)], {0: (0, 0)}, None),
+                ('rng_align_o', [(d[0], False)], {0: (1, 512)}, None), ('rng_align_s', [(d[0], False)], {0: (0, 513)}, None),
+                ('rng_eof', [(d[0], False)], {0: (12288, 8192)}, None),
+                ('bin_guest', ro2, w2, {'/tmp/apfsck': tools.apfsck()}),
+                ('bin_host', ro2, w2, {str(tools.apfsck()): tools.apfsck()}),
+                ('bin_src', ro2, w2, {'/usr/bin/apfsck': kit / 'tar'}),
+                ('bin_extra', ro2, w2, {'/usr/bin/apfsck': tools.apfsck(), '/usr/bin/x': kit / 'tar'}),
+                ('bin_1disk', [(d[0], False)], {0: (0, 4096)}, apfsck_bin),
+                ('bin_rw', [(d[0], False), (d[1], True)], w2, apfsck_bin),
+                ('bin_2disk', [(d[0], False), (d[1], False)], w2, apfsck_bin),
+                ('bin_ovlp', ro2, {0: (0, 8192), 1: (4096, 8192)}, apfsck_bin),
+                ('bin_same', ro2, {0: (0, 4096), 1: (0, 4096)}, apfsck_bin),
+                ('bin_miss', ro2, {0: (0, 4096)}, apfsck_bin),
+            ):
+                with self.subTest(bad=label), self.assertRaisesRegex(apfs_vm.Failed, expected_msg.get(label, '')):
+                    run_job(spec, ranges=rng, binaries=bins)
+                self.assertFalse(archive.exists())
+            multi = [(d[0], True), (d[1], False)]
+            for label, rc, output in (
+                ('rc1_with_ok', 1, f'{apfs_vm.OK}\n'),
+                ('rc1_failed', 1, 'APFS-JOB-FAILED 1\n'),
+                ('conflict_fail_then_ok', 0, f'APFS-JOB-FAILED 1\n{apfs_vm.OK}\n'),
+                ('conflict_ok_then_fail', 0, f'{apfs_vm.OK}\nAPFS-JOB-FAILED 1\n'),
+                ('missing_marker', 0, 'no-ok\n'),
+                ('substring_marker', 0, f'prefix {apfs_vm.OK} suffix\n'),
+            ):
+                with self.subTest(runtime=label):
+                    with self.assertRaisesRegex(apfs_vm.Failed, 'helper vol failed'):
+                        run_job(multi, rc=rc, output=output)
+                    self.assertFalse(archive.exists())
+            with self.subTest(runtime='timeout'):
+                with self.assertRaisesRegex(apfs_vm.Failed, 'no result in 5 s'):
+                    run_job(multi, timeout_exc=True)
+                self.assertFalse(archive.exists())
+
+    def test_arm64_volume_tools_initramfs_guards_and_check_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, kit = self._make_tools(root)
+            d0, d1 = root / 'd0.img', root / 'd1.img'
+            d0.write_bytes(bytes(16384))
+            d1.write_bytes(bytes(16384))
+            with self.assertRaises(apfs_vm.Failed):
+                apfs_vm.initramfs(tools, 'true\n', root / 'bad.initramfs', binaries={'/usr/bin/x': kit / 'tar'})
+            staged = {}
+
+            def fake_find(_cmd, cwd):
+                for item in Path(cwd).rglob('*'):
+                    if item.is_file() and not item.is_symlink():
+                        staged[item.relative_to(cwd).as_posix()] = (item.stat().st_mode & 0o777, item.read_bytes())
+                return b'.\0'
+
+            def fake_cpio(cmd, cwd, input, stdout, check):
+                stdout.write(b'cpio')
+                return subprocess.CompletedProcess(cmd, 0)
+            with patch.object(apfs_vm.subprocess, 'check_output', fake_find), patch.object(apfs_vm.subprocess, 'run', fake_cpio):
+                archive = apfs_vm.initramfs(tools, 'true\n', root / 'ok.initramfs', binaries={'/usr/bin/apfsck': tools.apfsck()})
+            self.assertTrue(archive.is_file() and staged['usr/bin/apfsck'] == (0o755, (kit / 'apfsck').read_bytes()))
+
+            # Real two-RO-window apfsck staging via job(): injected cpio failure after partial write leaves no residue.
+            work, fail_log = tools.work.parent, root / 'apfsck-cpio-fail.log'
+            staged.clear()
+
+            def fail_cpio(cmd, cwd, input, stdout, check):
+                self.assertEqual(cmd[0], 'cpio')
+                stdout.write(b'partial-cpio')
+                stdout.flush()
+                raise subprocess.CalledProcessError(2, cmd)
+
+            with patch.object(apfs_vm.subprocess, 'check_output', fake_find), \
+                 patch.object(apfs_vm.subprocess, 'run', fail_cpio):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    apfs_vm.job(
+                        tools, 'apfsck-fail', 'true\n', [(d0, False), (d0, False)], fail_log,
+                        memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS, timeout=5,
+                        ranges={0: (0, 4096), 1: (4096, 8192)}, binaries={'/usr/bin/apfsck': tools.apfsck()},
+                    )
+            self.assertEqual(staged['usr/bin/apfsck'], (0o755, (kit / 'apfsck').read_bytes()))
+            self.assertEqual({p.name for p in work.iterdir()}, {'tools'})
+            self.assertFalse(fail_log.exists())
+
+            # Pre-mount /sys/block/vdX/{serial,ro,size} guards fail closed before job body runs.
+            captured, ran = {}, root / 'ran.flag'
+
+            def cap_init(_t, s, p, _b):
+                captured.setdefault('s', s)
+                p.write_bytes(b'cpio')
+                return p
+
+            def ok_run(c, stdout, **kw):
+                stdout.write(apfs_vm.OK + '\n')
+                return subprocess.CompletedProcess(c, 0)
+
+            with patch.object(apfs_vm, 'initramfs', cap_init), patch.object(apfs_vm.subprocess, 'run', ok_run):
+                apfs_vm.job(tools, 'guard', f'printf ok > {apfs_vm.q(ran)}\n', [(d0, True), (d1, False)],
+                            root / 'guard.log', ranges={0: (4096, 8192), 1: (0, 12288)})
+            fake_sys = root / 'sys/block'
+            patched = captured['s'].replace('/sys/block', apfs_vm.q(fake_sys))
+
+            def run_guard(vda, vdb):
+                ran.unlink(missing_ok=True)
+                for dev, vals in (('vda', vda), ('vdb', vdb)):
+                    (fake_sys / dev).mkdir(parents=True, exist_ok=True)
+                    for k, v in vals.items():
+                        (fake_sys / dev / k).write_text(f'{v}\n')
+                return subprocess.run(['sh', '-e', '-c', patched], capture_output=True, text=True)
+
+            ga = {'serial': 'apfs0', 'ro': '0', 'size': str(8192 // system_disk.SECTOR)}
+            gb = {'serial': 'apfs1', 'ro': '1', 'size': str(12288 // system_disk.SECTOR)}
+            self.assertTrue(run_guard(ga, gb).returncode == 0 and ran.exists())
+            for label, va, vb in (
+                ('serial_a', {**ga, 'serial': 'apfs9'}, gb), ('serial_b', ga, {**gb, 'serial': 'apfs9'}),
+                ('rw_ro', {**ga, 'ro': '1'}, gb), ('ro_ro', ga, {**gb, 'ro': '0'}),
+                ('size_a', {**ga, 'size': str(8192 // system_disk.SECTOR + 1)}, gb),
+                ('size_b', ga, {**gb, 'size': str(12288 // system_disk.SECTOR + 1)}),
+            ):
+                with self.subTest(guard=label):
+                    self.assertTrue(run_guard(va, vb).returncode != 0 and not ran.exists())
+
+            # build_volumes.check() uses /usr/bin/apfsck only for Arm64VolumeTools; default Tools unchanged.
+            layout = {'isc': {'offset': 0, 'size': 4096}, 'main': {'offset': 4096, 'size': 8192}}
+            with patch.object(build_volumes, 'job', return_value='apfsck isc: 0\napfsck main: 0\n') as m:
+                build_volumes.check(tools, d0, layout)
+            self.assertEqual(m.call_args.args[3], [(d0, False), (d0, False)])
+            self.assertEqual(m.call_args.kwargs['ranges'], {0: (0, 4096), 1: (4096, 8192)})
+            self.assertEqual(m.call_args.kwargs['binaries'], {'/usr/bin/apfsck': tools.apfsck()})
+            self.assertTrue('/usr/bin/apfsck /dev/vda' in m.call_args.args[2] and '/usr/bin/apfsck /dev/vdb' in m.call_args.args[2])
+            self.assertNotIn(str(tools.apfsck()), m.call_args.args[2])
+            for label, bad_out in (
+                ('missing_isc', 'apfsck main: 0\n'),
+                ('missing_main', 'apfsck isc: 0\n'),
+                ('dup_isc', 'apfsck isc: 0\napfsck isc: 0\napfsck main: 0\n'),
+                ('dup_main', 'apfsck isc: 0\napfsck main: 0\napfsck main: 0\n'),
+                ('out_of_order', 'apfsck main: 0\napfsck isc: 0\n'),
+                ('nonzero_isc', 'apfsck isc: 1\napfsck main: 0\n'),
+                ('nonzero_main', 'apfsck isc: 0\napfsck main: 1\n'),
+            ):
+                with self.subTest(check=label), patch.object(build_volumes, 'job', return_value=bad_out), \
+                     self.assertRaises(RuntimeError):
+                    build_volumes.check(tools, d0, layout)
+            host_ck = root / 'host-apfsck'
+            host_ck.touch()
+            x86 = apfs_vm.Tools(root / 'x86-work')
+            with patch.object(x86, 'apfsck', return_value=host_ck), \
+                 patch.object(build_volumes, 'job', return_value='apfsck isc: 0\napfsck main: 0\n') as mx:
+                build_volumes.check(x86, d0, layout)
+            self.assertEqual(mx.call_args.kwargs['binaries'], {str(host_ck): host_ck})
+            self.assertIn(apfs_vm.q(host_ck), mx.call_args.args[2])
+
+    def test_arm64_rejects_in_place_before_assembly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, _ = self._make_tools(root)
+            logical = system_disk.store_pages(64 << 30) * system_disk.PAGE
+            main_size = system_disk.geometry(logical)[1][1]
+            sentinel = b'sentinel-do-not-overwrite\n'
+
+            os_ok = root / 'os.img'
+            os_ok.write_bytes(b'os-data')
+            existing = root / 'existing.img'
+            existing.write_bytes(sentinel)
+            hardlink = root / 'existing-hard.img'
+            os.link(existing, hardlink)
+            symlink = root / 'existing-sym.img'
+            os.symlink(existing, symlink)
+            dangling = root / 'dangling.img'
+            os.symlink(root / 'missing-target.img', dangling)
+            os_dir = root / 'os-dir'
+            os_dir.mkdir()
+            os_empty = root / 'os-empty.img'
+            os_empty.touch()
+            os_equal = root / 'os-equal.img'
+            with os_equal.open('wb') as f:
+                f.truncate(main_size)
+            os_over = root / 'os-over.img'
+            with os_over.open('wb') as f:
+                f.truncate(main_size + system_disk.PAGE)
+            fresh = root / 'fresh.img'
+
+            cases = (
+                ('existing_file', existing, os_ok, None),
+                ('existing_hardlink', hardlink, os_ok, None),
+                ('existing_symlink', symlink, os_ok, None),
+                ('dangling_symlink', dangling, os_ok, None),
+                ('grown_zero', fresh, os_ok, 0),
+                ('grown_nonzero', fresh, os_ok, 4096),
+                ('os_none', fresh, None, None),
+                ('os_missing', fresh, root / 'missing-os.img', None),
+                ('os_empty', fresh, os_empty, None),
+                ('os_dir', fresh, os_dir, None),
+                ('os_eq_main', fresh, os_equal, None),
+                ('os_gt_main', fresh, os_over, None),
+            )
+            for label, disk, os_src, grown in cases:
+                with self.subTest(case=label), \
+                     patch.object(system_disk, 'assemble', side_effect=AssertionError('assemble must not be called')) as assemble:
+                    with self.assertRaises(ValueError):
+                        build_volumes.system(
+                            tools, disk, logical, lambda name, p=os_src: p if name == 'OS' else os_ok,
+                            {}, False, tmp=root, grown=grown,
+                        )
+                    assemble.assert_not_called()
+                    self.assertEqual(existing.read_bytes(), sentinel)
+                    self.assertFalse(fresh.exists())
+                    self.assertTrue(dangling.is_symlink() and not dangling.exists())
+
+            x86 = apfs_vm.Tools(root / 'x86-work')
+            with patch.object(x86, 'mkapfs', return_value=root / 'mkapfs'), \
+                 patch.object(system_disk, 'assemble', side_effect=AssertionError('assemble reached')) as assemble:
+                with self.assertRaises(AssertionError):
+                    build_volumes.system(x86, existing, logical, lambda _: None, {}, False, tmp=root, grown=4096)
+                assemble.assert_called_once()
+                self.assertEqual(existing.read_bytes(), sentinel)
+
+    def test_arm64_volume_tools_rejects_output_and_kit_aliases_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, kit = self._make_tools(root)
+            work = tools.work.parent
+            disk_ro, disk_rw = root / 'ro.img', root / 'rw.img'
+            ro_bytes = b'RO-SENTINEL' + bytes(4096 - 11)
+            rw_bytes = b'RW-SENTINEL' + bytes(4096 - 11)
+            disk_ro.write_bytes(ro_bytes)
+            disk_rw.write_bytes(rw_bytes)
+            kit_file, kit_bytes = kit / 'tar', (kit / 'tar').read_bytes()
+            sym_work = root / 'sym-work'
+            os.symlink(work, sym_work)
+            img_path, log_link, kit_link, ok_log = (
+                work / 'alias.initramfs', root / 'alias.log', root / 'kit-alias.img', root / 'ok.log',
+            )
+            sentinel = b'SENTINEL-KEEP'
+
+            def make_link(kind, src, dst):
+                def _setup():
+                    (os.link if kind == 'hard' else os.symlink)(src, dst)
+                    return [dst]
+                return _setup
+
+            def write_sentinel(path, data=sentinel, *, link=None):
+                def _setup():
+                    path.write_bytes(data)
+                    created = [path]
+                    if link is not None:
+                        kind, dst = link
+                        (os.link if kind == 'hard' else os.symlink)(path, dst)
+                        created.append(dst)
+                    return created
+                return _setup
+
+            cases = (
+                ('log_direct_ro', [(disk_ro, False)], disk_ro, None, ()),
+                ('log_hard_ro', [(disk_ro, False)], log_link, make_link('hard', disk_ro, log_link), ()),
+                ('log_sym_ro', [(disk_ro, False)], log_link, make_link('sym', disk_ro, log_link), ()),
+                ('log_direct_rw', [(disk_rw, True), (disk_ro, False)], disk_rw, None, ()),
+                ('log_hard_rw', [(disk_rw, True), (disk_ro, False)], log_link, make_link('hard', disk_rw, log_link), ()),
+                ('log_sym_rw', [(disk_rw, True), (disk_ro, False)], log_link, make_link('sym', disk_rw, log_link), ()),
+                ('initramfs_direct_ro', [(img_path, False)], ok_log, write_sentinel(img_path, ro_bytes), [(img_path, ro_bytes)]),
+                ('initramfs_hard_ro', [(disk_ro, False)], ok_log, make_link('hard', disk_ro, img_path), ()),
+                ('initramfs_sym_ro', [(disk_ro, False)], ok_log, make_link('sym', disk_ro, img_path), ()),
+                ('initramfs_hard_rw', [(disk_rw, True), (disk_ro, False)], ok_log, make_link('hard', disk_rw, img_path), ()),
+                ('initramfs_sym_rw', [(disk_rw, True), (disk_ro, False)], ok_log, make_link('sym', disk_rw, img_path), ()),
+                ('log_initramfs_missing', [(disk_ro, False)], img_path, None, ()),
+                ('log_initramfs_existing', [(disk_ro, False)], img_path, write_sentinel(img_path), [(img_path, sentinel)]),
+                ('log_initramfs_sym_parent', [(disk_ro, False)], sym_work / 'alias.initramfs', None, ()),
+                ('log_initramfs_hard', [(disk_ro, False)], log_link,
+                 write_sentinel(img_path, link=('hard', log_link)), [(img_path, sentinel), (log_link, sentinel)]),
+                ('log_sym_to_initramfs', [(disk_ro, False)], log_link,
+                 write_sentinel(img_path, link=('sym', log_link)), [(img_path, sentinel)]),
+                ('initramfs_sym_to_log', [(disk_ro, False)], log_link,
+                 write_sentinel(log_link, link=('sym', img_path)), [(log_link, sentinel)]),
+                ('log_direct_kit', [(disk_ro, False)], kit_file, None, ()),
+                ('log_hard_kit', [(disk_ro, False)], log_link, make_link('hard', kit_file, log_link), ()),
+                ('log_sym_kit', [(disk_ro, False)], log_link, make_link('sym', kit_file, log_link), ()),
+                ('initramfs_hard_kit', [(disk_ro, False)], ok_log, make_link('hard', kit_file, img_path), ()),
+                ('initramfs_sym_kit', [(disk_ro, False)], ok_log, make_link('sym', kit_file, img_path), ()),
+                ('rw_direct_kit', [(kit_file, True)], ok_log, None, ()),
+                ('rw_hard_kit', [(kit_link, True)], ok_log, make_link('hard', kit_file, kit_link), ()),
+                ('rw_sym_kit', [(disk_ro, False), (kit_link, True)], ok_log, make_link('sym', kit_file, kit_link), ()),
+            )
+            for label, disks, log_path, setup, sentinels in cases:
+                with self.subTest(alias=label):
+                    created = []
+                    try:
+                        if setup:
+                            created.extend(setup())
+                        with patch.object(apfs_vm, 'initramfs', side_effect=AssertionError('must not stage')) as mock_init, \
+                             patch.object(apfs_vm.subprocess, 'run', side_effect=AssertionError('must not launch')) as mock_run:
+                            with self.assertRaises(apfs_vm.Failed):
+                                apfs_vm.job(tools, 'alias', 'true\n', disks, log_path,
+                                            memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS, timeout=5)
+                        mock_init.assert_not_called()
+                        mock_run.assert_not_called()
+                        self.assertEqual(disk_ro.read_bytes(), ro_bytes)
+                        self.assertEqual(disk_rw.read_bytes(), rw_bytes)
+                        self.assertEqual(kit_file.read_bytes(), kit_bytes)
+                        self.assertFalse(ok_log.exists())
+                        for path, expected in sentinels:
+                            self.assertEqual(path.read_bytes(), expected)
+                    finally:
+                        for path in reversed(created):
+                            path.unlink(missing_ok=True)
+
+
+@unittest.skipUnless(
+    os.environ.get('APFS_ARM64_VOLUMES') == '1' and os.environ.get('APFS_ARM64_KIT'),
+    'set APFS_ARM64_VOLUMES=1 and APFS_ARM64_KIT to run the ARM64 TCG system/project volume integration test',
+)
+class Arm64VolumesIntegrationTests(unittest.TestCase):
+    """Opt-in ARM64 TCG synthetic system() + project() integration test (RFC #240 PR 2).
+
+    Env: APFS_ARM64_VOLUMES=1, APFS_ARM64_KIT=<offline kit>, optional APFS_ARM64_LOGS=<log parent dir>.
+    Requires a host where `unshare -r` user namespaces succeed (used by system_disk.isc_container);
+    does not claim unprivileged success on hosts that restrict user namespaces.
+    Runs synthetic temporary sparse files only (128 MiB inputs/Project, 64 GiB partition store geometry);
+    retains per-run synthetic logs (including on failure) only if APFS_ARM64_LOGS is supplied, and writes
+    success-only summary.json without retaining images, overlay archives, or kit files.
+    """
+
+    def test_arm64_tcg_system_and_project_volumes(self):
+        kit = Path(os.environ['APFS_ARM64_KIT'])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            log_dir, work = _arm64_log_dir(tmp), tmp / 'work'
+            print(f'ARM64 volumes logs: {log_dir}')
+            try:
+                tools = apfs_vm.Arm64VolumeTools(work, kit)
+                qemu_ver = subprocess.check_output(
+                    [str(tools.qemu()), '--version'], text=True, timeout=ARM64_JOB_TIMEOUT_S).splitlines()[0]
+                t0 = time.monotonic()
+
+                def make_container(name, label, script=None, *, uuid_str=None):
+                    path = tmp / f'{name}.img'
+                    build_volumes.empty(path, ARM64_DISK_MIB << 20)
+                    cmd = [str(tools.mkapfs()), '-L', label] + (['-u', uuid_str] if uuid_str else []) + [str(path)]
+                    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, timeout=ARM64_JOB_TIMEOUT_S)
+                    if script:
+                        apfs_vm.volume_job(tools, f'prep-{name}', path, 0, script, log_dir / f'prep-{name}.log',
+                                           writable=True, memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS, timeout=ARM64_JOB_TIMEOUT_S)
+                    return path
+
+                os_img = make_container('os', 'System')
+                vtools = system_disk.volume_tools(tools.mkapfs())
+                # Pinned apfsprogs 1bd1c1c2 include/apfs/raw.h:330,332,1227 defines APFS_MIN_USER_INO_NUM as 16,
+                # APFS_UNIFIED_ID_SPACE_MARK as 0x0800000000000000, and apfs_next_obj_id (u64) at offset 0xB0;
+                # apfsck/inode.c:809-832,878-884 requires System group non-reserved inodes to be at least mark + 16,
+                # and linux-apfs-rw 03187127 inode.c:1939 allocates from next_obj_id. Set next_obj_id and role S
+                # on the empty System APSB before populating any files.
+                img = vtools.Image(os_img)
+                with img.handle, img.map:
+                    (_, _, block, apsb), = vtools.Container(img).volumes()
+                    struct.pack_into('<Q', apsb, 0xB0, 0x0800000000000000 + 16)
+                    struct.pack_into('<H', apsb, vtools.APSB_ROLE, vtools.ROLES['S'])
+                    img.put(block, apsb)
+                    img.map.flush()
+                apfs_vm.volume_job(tools, 'prep-os', os_img, 0, (
+                    'mkdir -p System/Library/Templates/Data/private/var/db/dslocal/nodes/Default/users '
+                    'System/Library/Templates/Data/Library/Apple System/Library/Templates/Data/Library/Preferences '
+                    'System/Library/Templates/Data/Users System/Library/Templates/Data/Volumes usr/share Applications System/Library\n'
+                    "printf '/Applications\\tApplications\\n' > usr/share/firmlinks\n"
+                    "printf 'pr2-system-marker\\n' > System/Library/pr2-system-marker.txt\n"),
+                    log_dir / 'prep-os.log', writable=True, memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS, timeout=ARM64_JOB_TIMEOUT_S)
+                os_cryptex = make_container('os-cryptex', 'OSCryptex', (
+                    'mkdir -p System/Library/dyld\n'
+                    "printf 'arm64e-dyld\\n' > System/Library/dyld/dyld_shared_cache_arm64e\n"
+                    "printf 'x86-excluded\\n' > System/Library/dyld/dyld_shared_cache_x86_64\n"
+                    "printf 'pr2-os-cryptex\\n' > System/Library/dyld/pr2-os-cryptex-marker.txt\n"))
+                app_cryptex = make_container('app-cryptex', 'AppCryptex', (
+                    'mkdir -p System/Applications\n'
+                    "printf 'pr2-app-cryptex\\n' > System/Applications/pr2-app-cryptex-marker.txt\n"))
+                t_prep = time.monotonic() - t0
+                src_imgs = {'OS': os_img, 'Cryptex1,SystemOS': os_cryptex, 'Cryptex1,AppOS': app_cryptex}
+                src_sha = {k: apfs_vm.sha256_file(p) for k, p in src_imgs.items()}
+
+                recipe_dir = tmp / 'recipe'
+                recipe_dir.mkdir()
+                (recipe_dir / 'data.txt').write_text('pr2-data-marker\n')
+                (recipe_dir / 'project.txt').write_text('pr2-project-marker\n')
+                recipe = {'base': recipe_dir, 'project_mounts': ['usr/local/pr2'], 'file': [
+                    {'volume': 'Data', 'path': 'Library/PR2/data-marker.txt', 'source': 'data.txt', 'mode': 0o644},
+                    {'volume': 'Project', 'path': 'usr/local/pr2/project-marker.txt', 'source': 'project.txt', 'mode': 0o644},
+                ]}
+                partition_bytes = 64 << 30
+                logical = system_disk.store_pages(partition_bytes) * system_disk.PAGE
+                sys_tmp, proj_tmp, disk = work / 'sys-tmp', work / 'proj-tmp', tmp / 'disk.img'
+                sys_tmp.mkdir(parents=True)
+                proj_tmp.mkdir(parents=True)
+
+                t_s0 = time.monotonic()
+                layout = build_volumes.system(tools, disk, logical, src_imgs.__getitem__, recipe, in_system=False, tmp=sys_tmp)
+                t_system = time.monotonic() - t_s0
+
+                recheck_dir = log_dir / 'recheck'
+                recheck_dir.mkdir(exist_ok=True)
+                t_ck0 = time.monotonic()
+                build_volumes.check(tools, disk, layout, work=recheck_dir)
+                t_recheck = time.monotonic() - t_ck0
+
+                self.assertEqual({k: apfs_vm.sha256_file(p) for k, p in src_imgs.items()}, src_sha)
+                apfsck_statuses = dict(re.findall(r'apfsck (isc|main): (\d+)', (work / 'apfsck.log').read_text(errors='replace')))
+                self.assertEqual(apfsck_statuses, {'isc': '0', 'main': '0'})
+                recheck_statuses = dict(re.findall(r'apfsck (isc|main): (\d+)', (recheck_dir / 'apfsck.log').read_text(errors='replace')))
+                self.assertEqual(recheck_statuses, {'isc': '0', 'main': '0'})
+
+                isc_by_role = {v['role']: v for v in layout['isc']['volumes']}
+                for name, role in system_disk.ISC_VOLUMES.items():
+                    self.assertEqual(isc_by_role[vtools.ROLES[role]]['uuid'], build_volumes.UUID[name])
+                mv = {v['index']: v for v in layout['main']['volumes']}
+                self.assertEqual([mv[i]['role'] for i in range(4)], [vtools.ROLES[r] for r in ('S', 'D', 'B', 'V')])
+                for i, name in ((1, 'Data'), (2, 'Preboot'), (3, 'VM')):
+                    self.assertEqual(mv[i]['uuid'], build_volumes.UUID[name])
+                self.assertEqual(mv[0]['group'], build_volumes.UUID['Data'])
+                self.assertEqual(mv[1]['group'], build_volumes.UUID['Data'])
+
+                t_p0 = time.monotonic()
+                proj_disk = make_container('project', 'Project', uuid_str=build_volumes.UUID['Project'])
+                build_volumes.project(tools, proj_disk, proj_tmp, recipe)
+                proj_apfsck_log = log_dir / 'project-apfsck.log'
+                with proj_apfsck_log.open('w') as log:
+                    proj_apfsck = subprocess.run(
+                        [str(tools.apfsck()), str(proj_disk)],
+                        stdout=log, stderr=subprocess.STDOUT, check=False, timeout=ARM64_JOB_TIMEOUT_S,
+                    )
+                    log.write(f'\n[apfsck rc={proj_apfsck.returncode}]\n')
+                self.assertEqual(proj_apfsck.returncode, 0, proj_apfsck_log.read_text(errors='replace'))
+                t_project = time.monotonic() - t_p0
+
+                # Fresh RO cold guests: verify System (0), Data (1), Preboot (2), VM (3), Project (0) and marker isolation.
+                ro_guard = (
+                    'test "$(cat /sys/block/vda/serial)" = apfs0\n'
+                    'test "$(cat /sys/block/vda/ro)" = 1\n'
+                    'grep -q " /m apfs ro[, ]" /proc/mounts\n'
+                )
+                markers = {
+                    'system': 'System/Library/pr2-system-marker.txt',
+                    'data': 'Library/PR2/data-marker.txt',
+                    'os_cryptex': 'Cryptexes/OS/System/Library/dyld/pr2-os-cryptex-marker.txt',
+                    'app_cryptex': 'Cryptexes/App/System/Applications/pr2-app-cryptex-marker.txt',
+                    'project': 'usr/local/pr2/project-marker.txt',
+                }
+
+                def ro_checks(*, eq=(), dirs=(), files=(), absent=(), extra=()):
+                    lines = [
+                        *(f'test "$(cat {apfs_vm.q(p)})" = {apfs_vm.q(v)}' for p, v in eq),
+                        *(f'test -d {apfs_vm.q(p)}' for p in dirs),
+                        *(f'test -f {apfs_vm.q(p)}' for p in files),
+                        *(f'test ! -e {apfs_vm.q(p)}' for p in absent),
+                        *extra,
+                    ]
+                    return '\n'.join(lines) + '\n'
+
+                def absent_markers(*keep):
+                    return tuple(p for k, p in markers.items() if k not in keep)
+
+                main_win = (disk, layout['main']['offset'], layout['main']['size'])
+                t_r0 = time.monotonic()
+                for name, target, vol, body in (
+                    ('ro-system', main_win, 0, ro_checks(
+                        eq=((markers['system'], 'pr2-system-marker'),),
+                        absent=absent_markers('system'),
+                    )),
+                    ('ro-data', main_win, 1, ro_checks(
+                        eq=((markers['data'], 'pr2-data-marker'),),
+                        dirs=('private/var/db/dslocal/nodes/Default/users', 'Library/Apple', 'Users', 'Volumes', 'Applications'),
+                        files=('private/var/db/com.apple.xpc.launchd/disabled.plist',),
+                        absent=absent_markers('data'),
+                    )),
+                    ('ro-preboot', main_win, 2, ro_checks(
+                        eq=(
+                            ('Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e', 'arm64e-dyld'),
+                            (markers['os_cryptex'], 'pr2-os-cryptex'),
+                            (markers['app_cryptex'], 'pr2-app-cryptex'),
+                        ),
+                        absent=('Cryptexes/OS/System/Library/dyld/dyld_shared_cache_x86_64', *absent_markers('os_cryptex', 'app_cryptex')),
+                    )),
+                    ('ro-vm', main_win, 3, ro_checks(
+                        absent=absent_markers(),
+                        extra=('entries=$(ls -A)', 'test -z "$entries"'),
+                    )),
+                    ('ro-project', proj_disk, 0, ro_checks(
+                        eq=((markers['project'], 'pr2-project-marker'), ('.project-mounts', 'usr/local/pr2')),
+                        absent=absent_markers('project'),
+                    )),
+                ):
+                    apfs_vm.volume_job(tools, name, target, vol, ro_guard + body, log_dir / f'{name}.log',
+                                       writable=False, memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS, timeout=ARM64_JOB_TIMEOUT_S)
+                t_readback = time.monotonic() - t_r0
+
+                # Sparse store replay: compare GPT copies, APFS starts, and sparse data_ranges nonzero extents.
+                t_st0 = time.monotonic()
+                store_path, header_path = tmp / 'system.store.sparse', tmp / 'system.header.sparse'
+                pages, present, meta_sha = system_disk.store_image(disk, store_path, partition_bytes)
+                system_disk.store_header_image(header_path, partition_bytes, pages, present)
+                self.assertTrue(pages == logical // system_disk.PAGE and 0 < present < pages)
+                self.assertEqual(header_path.read_bytes()[40:40 + system_disk.PAGE], system_disk.store_header(pages, present))
+                with disk.open('rb') as raw, system_disk.StoreImage(store_path, pages) as store:
+                    for offset, expected in system_disk.gpt(logical):
+                        raw.seek(offset)
+                        self.assertEqual(raw.read(len(expected)), expected)
+                        p0, pcount = offset // system_disk.PAGE, -(-(offset % system_disk.PAGE + len(expected)) // system_disk.PAGE)
+                        buf = store.pages(p0, pcount)
+                        self.assertEqual(buf[offset % system_disk.PAGE:offset % system_disk.PAGE + len(expected)], expected)
+                    for cname in ('isc', 'main'):
+                        p0 = layout[cname]['offset'] // system_disk.PAGE
+                        raw.seek(p0 * system_disk.PAGE)
+                        head = raw.read(4 * system_disk.PAGE)
+                        self.assertTrue(head[32:36] == b'NXSB' and store.pages(p0, 4) == head)
+                    checked_pages = 0
+                    for start, end in system_disk.data_ranges(raw, logical):
+                        p, p_end = start // system_disk.PAGE, min(pages, -(-end // system_disk.PAGE))
+                        while p < p_end:
+                            n = min(system_disk.RUN, p_end - p)
+                            raw.seek(p * system_disk.PAGE)
+                            self.assertEqual(store.pages(p, n), raw.read(n * system_disk.PAGE))
+                            checked_pages += n
+                            p += n
+                    self.assertGreaterEqual(checked_pages, present)
+                t_store = time.monotonic() - t_st0
+
+                (log_dir / 'summary.json').write_text(json.dumps({
+                    'host': platform.platform(), 'qemu_version': qemu_ver, 'partition_bytes': partition_bytes,
+                    'logical_bytes': logical, 'store_pages': pages, 'present_pages': present,
+                    'checked_sparse_pages': checked_pages, 'store_meta_sha256': meta_sha,
+                    'apfsck_rc': {
+                        **{k: int(v) for k, v in apfsck_statuses.items()},
+                        'recheck': {k: int(v) for k, v in recheck_statuses.items()},
+                        'project': proj_apfsck.returncode,
+                    },
+                    'source_sha256': src_sha,
+                    'timings_s': {k: round(v, 3) for k, v in (
+                        ('prep', t_prep), ('system', t_system), ('recheck', t_recheck), ('project', t_project),
+                        ('readback', t_readback), ('store_replay', t_store), ('total', time.monotonic() - t0))},
+                    'limitations': (
+                        'Synthetic 128 MiB inputs and 64 GiB sparse partition geometry under ARM64 TCG only; '
+                        'requires working `unshare -r` user-namespace support for system_disk.isc_container '
+                        '(no unprivileged-host guarantee).'
+                    ),
+                }, indent=2) + '\n')
+            finally:
+                if work.is_dir():
+                    for log_file in work.glob('*.log'):
+                        (log_dir / log_file.name).write_bytes(log_file.read_bytes())
 
 
 if __name__ == '__main__':
