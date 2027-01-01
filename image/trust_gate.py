@@ -160,6 +160,8 @@ def scan(root_image, data_seed, work, scanner, root_inventory=None, project_imag
 def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, scratch, tools=None, layout=None):
     """ROOT_IMAGE is the system disk; DATA_SEED the empty seed the boot bundle carries for it (bound, never scanned). TOOLS
     runs the scan (apfs_vm: a guest by default); LAYOUT is the disk's (disk.json beside the disk by default)."""
+    if isinstance(tools, apfs_vm.Arm64Tools):
+        return _scan_arm64(root_image, data_seed, work, scanner, root_inventory, project_image, scratch, tools, layout)
     packed = [('Project', project_image)] if project_image else []
     unpacked = []
     for name, source in packed:
@@ -200,6 +202,60 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
         apfs_vm._binaries = original
         for target in unpacked:
             target.unlink(missing_ok=True)
+    return _finish_inventory(root_image, data_seed, work, root_inventory, project_image, outputs)
+
+
+def _scan_arm64(root_image, data_seed, work, scanner, root_inventory, project_image, scratch, tools, layout):
+    if not isinstance(tools, apfs_vm.Arm64InventoryTools):
+        raise ValueError('ARM64 trust scan requires Arm64InventoryTools')
+    if root_inventory is not None:
+        raise ValueError('ARM64 trust scan does not support cached root_inventory')
+    try:
+        if Path(scanner).resolve(strict=True) != tools.scanner():
+            raise ValueError('ARM64 trust scan scanner does not match Arm64InventoryTools')
+    except (OSError, TypeError) as exc:
+        raise ValueError(f'ARM64 trust scan requires the verified scanner: {scanner!r}') from exc
+    allowed = {tools.work.name} if tools.work.parent.resolve() == scratch.resolve() else set()
+    if scratch.is_symlink() or any(p.is_symlink() or p.name not in allowed for p in scratch.iterdir()):
+        raise ValueError('ARM64 trust scan requires a fresh exclusive scratch directory')
+    try:
+        if layout is not None and (not isinstance(layout, dict) or 'main' not in layout):
+            raise TypeError
+        volumes = disk_volumes(root_image, layout)
+    except (KeyError, TypeError) as exc:
+        raise ValueError('Malformed disk layout') from exc
+    if not all(apfs_vm._is_int(i) and i >= 0 and apfs_vm._is_int(o) and apfs_vm._is_int(s) and o >= 0 < s
+               and o % apfs_vm.SECTOR == 0 == s % apfs_vm.SECTOR for _, i, (o, s) in volumes):
+        raise ValueError('Malformed disk layout')
+    jobs = [(name, root_image, f'ro,vol={index}', {0: window}) for name, index, window in volumes]
+    unpacked, outputs = [], []
+    try:
+        if project_image:
+            target = scratch / 'scan-project.img'
+            logical, extents = regions(Path(project_image).read_bytes())
+            with target.open('xb') as f:
+                unpacked.append(target); f.truncate(logical)
+                for offset, block in extents:
+                    f.seek(offset); f.write(block)
+            jobs.append(('Project', target, 'ro', None))
+        for name, disk, opt, ranges in jobs:
+            out = scratch / f'{name}.inventory'
+            with out.open('xb') as f:
+                outputs.append(out); f.truncate(1024 << 20)
+            script = (f'mkdir -p /image/{name}\nmount -t apfs -o {opt} /dev/vda /image/{name}\n'
+                      f'{apfs_vm.ARM64_SCANNER_GUEST} /image/{name} > /dev/vdb\numount /image/{name}\n')
+            apfs_vm.job(tools, f'macho-inventory-{name.lower()}', script, [(disk, False), (out, True)],
+                        work / f'inventory-{name.lower()}.log', timeout=1800, ranges=ranges,  # per-guest budget (c82872b image/trust_gate.py:198 trust_gate._scan 1800 s deadline)
+                        binaries={apfs_vm.ARM64_SCANNER_GUEST: tools.scanner()})
+        return _finish_inventory(root_image, data_seed, work, None, project_image, outputs)
+    except BaseException:
+        for out in outputs: out.unlink(missing_ok=True)
+        raise
+    finally:
+        for target in unpacked: target.unlink(missing_ok=True)
+
+
+def _finish_inventory(root_image, data_seed, work, root_inventory, project_image, outputs):
     binding = root_binding(root_image)
     project_hash = file_sha256(project_image)
     seed_hash = file_sha256(data_seed)

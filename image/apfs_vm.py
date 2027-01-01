@@ -41,6 +41,7 @@ ARM64_GUEST_LIBS = ('libacl.so.1', 'libc.so.6', 'libpcre2-8.so.0', 'libselinux.s
 ARM64_KIT_FILES = frozenset((*ARM64_GUEST_BINS, *ARM64_GUEST_LIBS,
                              'Image', 'apfs.ko', 'apfsck', 'mkapfs', 'qemu-system-aarch64'))
 ARM64_APFSCK_GUEST = '/usr/bin/apfsck'
+ARM64_SCANNER_GUEST = '/usr/bin/macho-inventory'
 # 512-byte sector unit: matches system_disk.SECTOR (GPT) and Linux /sys/block/<dev>/size.
 SECTOR = 512
 OK = 'APFS-JOB-OK'
@@ -279,6 +280,23 @@ class Arm64VolumeTools(Arm64Tools):
         self._kit_inodes = frozenset((st.st_dev, st.st_ino) for st in (os.stat(p) for p in self._kit_paths))
 
 
+class Arm64InventoryTools(Arm64VolumeTools):
+    """Opt-in AArch64 TCG APFS tools for bounded read-only Mach-O inventory jobs."""
+
+    def __init__(self, work, kit, scanner, scanner_sha256):
+        super().__init__(work, kit)
+        if not isinstance(scanner, (str, os.PathLike)):
+            raise Failed(f'ARM64 inventory scanner must be a path: {scanner!r}')
+        path = Path(scanner)
+        _check_arm64_file('macho-inventory', path, scanner_sha256, self.release)
+        self._scanner = path.resolve(strict=True)
+        st = os.stat(self._scanner)
+        self._kit_paths |= {self._scanner}; self._kit_inodes |= {(st.st_dev, st.st_ino)}
+
+    def scanner(self):
+        return self._scanner
+
+
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -333,6 +351,16 @@ def _validate_arm64_volume_disks(disks, ranges):
 def _validate_arm64_volume_binaries(tools, binaries, validated=None, checked_ranges=None):
     if not binaries:
         return False
+    if isinstance(tools, Arm64InventoryTools) and isinstance(binaries, dict) and list(binaries) == [ARM64_SCANNER_GUEST]:
+        source = binaries[ARM64_SCANNER_GUEST]
+        if not isinstance(source, Path) or source != tools.scanner():
+            raise Failed('Arm64InventoryTools extra guest binary must be the verified scanner')
+        if validated is not None:
+            if len(validated) != 2 or validated[0][1] or not validated[1][1]:
+                raise Failed('Arm64InventoryTools scanner requires RO input and RW output disks')
+            if not set(checked_ranges).issubset({0}):
+                raise Failed('Arm64InventoryTools scanner allows an optional range only on disk 0')
+        return True
     if not isinstance(binaries, dict) or list(binaries) != [ARM64_APFSCK_GUEST]:
         raise Failed('Arm64VolumeTools allows only /usr/bin/apfsck as extra guest binary')
     source = binaries[ARM64_APFSCK_GUEST]

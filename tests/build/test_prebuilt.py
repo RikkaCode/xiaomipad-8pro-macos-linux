@@ -768,5 +768,329 @@ class Isolation(Temporary):
             self.assertEqual((current / pin['path']).read_bytes(), blob)
 
 
+class Arm64BundleTests(Temporary):
+    def setUp(self):
+        super().setUp()
+        self.root = self.root.resolve()
+        self.ab = runpy.run_path(str(SUPPORT / 'arm64_bundle.py'))
+        self.g = self.ab['assemble'].__globals__
+        self.proj, self.port, self.inp, self.work = [self.root / n for n in ('project', 'port', 'input', 'work')]
+        for path in (self.proj, self.port, self.inp, self.work):
+            path.mkdir()
+        self.build_link = self.root / 'build'
+        self.build_link.symlink_to(self.work / 'build')
+        self.identity = dict(schema=1, board='piano', profile='esp-persistent', keyless=True, vendor_firmware=False,
+                             project='counhopig/xiaomipad-8pro-macos-linux', version='2.4.6', commit='a' * 40,
+                             components={})
+        self.enterContext(patch.dict(self.g, PROJECT=self.proj, PORT=self.port, INPUT=self.inp,
+                                     WORK=self.work, BUILD_LINK=self.build_link))
+
+    def test_contract_rejects_invalid_inputs_and_env(self):
+        import platform
+        valid = ('0' * 64, '1' * 64, '2' * 64, 100000, 16)
+        with patch.object(sys, 'platform', 'linux'), patch.object(platform, 'machine', return_value='aarch64'), \
+                patch.dict(os.environ, {}, clear=True), patch.object(subprocess, 'check_output', return_value=''):
+            self.ab['_check_contract'](*valid)
+            self.assertEqual((os.environ['BOARD'], os.environ['PYTHONDONTWRITEBYTECODE']), ('piano', '1'))
+        for plat, arch in (('darwin', 'aarch64'), ('linux', 'x86_64')):
+            with patch.object(sys, 'platform', plat), patch.object(platform, 'machine', return_value=arch), \
+                    patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, 'native Linux arm64'):
+                self.ab['_check_contract'](*valid)
+        with patch.object(sys, 'platform', 'linux'), patch.object(platform, 'machine', return_value='aarch64'), \
+                patch.object(subprocess, 'check_output', return_value=''):
+            for idx, bad, label in ((0, 'short', 'sums_sha256'), (1, 'A' * 64, 'manifest_sha256'),
+                                    (2, 123, 'disk_sha256'), (3, 0, 'disk_sectors'), (3, True, 'disk_sectors'),
+                                    (4, -1, 'android_gib'), (4, False, 'android_gib')):
+                args = [*valid[:idx], bad, *valid[idx + 1:]]
+                with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, f'invalid {label}'):
+                    self.ab['_check_contract'](*args)
+            for env, pat in (({'PROJECT_REVISION': 'deadbeef'}, 'PROJECT_REVISION'), ({'BOARD': 'other'}, 'BOARD')):
+                with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(ValueError, pat):
+                    self.ab['_check_contract'](*valid)
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(subprocess, 'check_output', return_value=' M VERSION\n'), \
+                    self.assertRaisesRegex(ValueError, 'clean'):
+                self.ab['_check_contract'](*valid)
+            self.build_link.unlink()
+            self.build_link.symlink_to(self.work / 'other')
+            with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, '/build must symlink'):
+                self.ab['_check_contract'](*valid)
+            self.build_link.unlink()
+            self.build_link.symlink_to(self.work / 'build')
+            (self.work / 'bundle').mkdir()
+            with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, '/work'):
+                self.ab['_check_contract'](*valid)
+
+    def _write_installer_inputs(self, initramfs, *, overrides=None, drop=()):
+        kernel = bytearray(64)
+        kernel[:2], kernel[16:24], kernel[56:60] = b'MZ', (64).to_bytes(8, 'little'), b'ARM\x64'
+        dtb = struct.pack('>II', 0xd00dfeed, 40) + bytes(32)
+        cmdline = f'piano.installer=1 piano.initrd_sha256={SHA(initramfs)}'.encode()
+        hdr = bytearray(4096)
+        hdr[:8], hdr[64:64 + len(cmdline)] = b'ANDROID!', cmdline
+        struct.pack_into('<I4xI16xII', hdr, 8, len(kernel), len(initramfs), 4096, 2)
+        struct.pack_into('<II', hdr, 1644, 1660, len(dtb))
+        pad = lambda b: b + bytes((-len(b)) % 4096)
+        image = bytes(hdr) + pad(bytes(kernel)) + pad(initramfs) + pad(dtb)
+        parts = {'installer.img': image, 'Image': bytes(kernel), 'initramfs.img': initramfs,
+                 'piano.dtb': dtb, 'cmdline': cmdline + b'\n'}
+        doc = dict(format=1, board='piano', version=self.identity['version'], commit=self.identity['commit'],
+                   files={k: dict(size=len(v), sha256=SHA(v)) for k, v in parts.items()})
+        doc.update(overrides or {})
+        for key in drop:
+            doc.pop(key, None)
+        raw = P['_json'](doc)
+        (self.inp / 'installer.img').write_bytes(image)
+        (self.inp / 'installer-manifest.json').write_bytes(raw)
+        return image, SHA(raw)
+
+    def test_verify_installer_identity_pins_and_xz(self):
+        import lzma
+        sums = ('0' * 64 + '  prebuilt-manifest.json\n').encode()
+        (self.inp / 'dist').mkdir()
+        (self.inp / 'dist' / SUM).write_bytes(sums)
+        self_img = runpy.run_path(str(ROOT / 'boot/installer/installer-self-image'))
+        valid_xz = lzma.compress(b'synthetic-cpio', format=lzma.FORMAT_XZ)
+        scanner = b'\x7fELFsynthetic-scanner'
+        base = {'opt/installer/release-identity.json': P['_json'](self.identity),
+                'opt/installer/prebuilt.sha256': sums, 'opt/installer/bin/macho-inventory': scanner}
+        seq = 0
+
+        def invoke(initramfs=valid_xz, members=None, overrides=None, drop=(), pin=None):
+            nonlocal seq
+            seq += 1
+            stage = self.root / f'stage-{seq}'
+            stage.mkdir()
+            image, manifest_sha = self._write_installer_inputs(initramfs, overrides=overrides, drop=drop)
+            table = dict(base if members is None else members)
+            def extract(_, member):
+                if member not in table:
+                    raise ValueError(f'missing initramfs member: {member}')
+                return table[member]
+            with patch.object(runpy, 'run_path', return_value=self_img), patch.dict(self.g, _cpio_extract=extract):
+                return image, self.ab['_verify_installer'](self.identity, P, pin or manifest_sha, stage, sums)
+
+        image, (inst_copy, inst_sha, scanner_path, scanner_sha) = invoke()
+        self.assertEqual((inst_sha, inst_copy.read_bytes()), (SHA(image), image))
+        self.assertEqual((scanner_sha, scanner_path.read_bytes()), (SHA(scanner), scanner))
+        self.assertEqual(stat.S_IMODE(scanner_path.stat().st_mode), 0o755)
+        with self.assertRaisesRegex(ValueError, 'manifest SHA-256 mismatch'):
+            invoke(pin='f' * 64)
+        for overrides, drop in (({'commit': 'b' * 40}, ()), ({'commit': self.identity['commit'][:12]}, ()),
+                                ({'revision': self.identity['commit'][:12]}, ('commit',)),
+                                ({'version': '9.9.9'}, ()), ({'board': 'other'}, ())):
+            with self.subTest(overrides=overrides, drop=drop), self.assertRaises(ValueError):
+                invoke(overrides=overrides, drop=drop)
+        with self.assertRaises((lzma.LZMAError, ValueError)):
+            invoke(initramfs=b'not-an-xz-stream')
+        with self.assertRaisesRegex(ValueError, 'xz'):
+            invoke(initramfs=valid_xz + b'trailing')
+        wrong_id = P['_json'](dict(self.identity, commit='b' * 40))
+        for bad in ({k: v for k, v in base.items() if k != 'opt/installer/release-identity.json'},
+                    {**base, 'opt/installer/release-identity.json': wrong_id},
+                    {k: v for k, v in base.items() if k != 'opt/installer/prebuilt.sha256'},
+                    {**base, 'opt/installer/prebuilt.sha256': b'f' * 64 + b'  prebuilt-manifest.json\n'},
+                    {k: v for k, v in base.items() if k != 'opt/installer/bin/macho-inventory'}):
+            with self.subTest(keys=sorted(bad)), self.assertRaises(ValueError):
+                invoke(members=bad)
+
+    def test_crosscheck_bundle_roles_firmware_and_digests(self):
+        rel_mod = runpy.run_path(str(SUPPORT / 'release_manifest.py'))
+        fw_mod = runpy.run_path(str(SUPPORT / 'firmware_cache.py'))
+        fw_blobs = [('fw0.bin', b'fw00'), ('fw1.bin', b'fw11')]
+        captured_fw = [dict(path=p, size=len(b), sha256=SHA(b)) for p, b in fw_blobs]
+        fw_cache = dict(parse_inventory=fw_mod['parse_inventory'], pins=lambda: captured_fw)
+        packed_sha, root_code_sha = SHA(b'proj'), SHA(b'root-code')
+        disk_bytes, store_bytes, disk_sectors, android_gib = 64 << 20, 32 << 20, 100000, 16
+        roles = {'payload': 'BOOT.BIN', 'installer': 'installer.img', 'stage0': 'stage0.bin',
+                 'uefi_esp': 'uefi-esp.img', 'uni_xnu_efi': 'UniXNU.efi', 'unixnu_toml': 'unixnu.toml',
+                 'disk': 'disk.sparse', 'disk_header': 'disk-header.sparse', 'version': 'VERSION',
+                 'esp': 'esp.fat', 'esp_firmware': 'esp-firmware.json',
+                 'esp_firmware_00': 'esp-firmware-00.bin', 'esp_firmware_01': 'esp-firmware-01.bin'}
+        fw_json = json.dumps(dict(schema=1, board='piano', files={e['path']: e['sha256'] for e in captured_fw},
+                                  sizes={e['path']: e['size'] for e in captured_fw}), sort_keys=True).encode()
+        version_doc = dict(version=self.identity['version'], disk_bytes=disk_bytes, root_code_sha256=root_code_sha,
+                           project_sha256=packed_sha, esp_firmware_sha256=SHA(fw_json))
+
+        def check(tag, *, edit=None, edit_version=None, tamper=None, fw_arg=None):
+            bundle = self.root / f'bundle-{tag}'
+            bundle.mkdir()
+            ver = dict(version_doc)
+            if edit_version:
+                edit_version(ver)
+            data_map = {n: f'body-{r}'.encode() for r, n in roles.items()}
+            data_map.update({'VERSION': (json.dumps(ver, sort_keys=True) + '\n').encode(),
+                             'esp-firmware.json': fw_json, 'esp-firmware-00.bin': fw_blobs[0][1],
+                             'esp-firmware-01.bin': fw_blobs[1][1]})
+            files = {}
+            for role, name in roles.items():
+                (bundle / name).write_bytes(data_map[name])
+                files[role] = dict(name=name, bytes=len(data_map[name]), sha256=SHA(data_map[name]))
+            install = dict(format=2, layout='android-macos', **version_doc, store_bytes=store_bytes, files=files)
+            if edit:
+                edit(install)
+            (bundle / 'install.json').write_text(json.dumps(install), encoding='utf-8')
+            rel_mod['write_release_manifest'](
+                bundle, list(roles.values()), version=self.identity['version'], revision=self.identity['commit'][:12],
+                board='piano', built_utc='2026-01-01T00:00:00Z', write_version=False,
+                build_params=dict(layout='android-macos', disk_sectors=disk_sectors, disk_bytes=disk_bytes,
+                                  store_bytes=store_bytes, android_gib=android_gib))
+            if tamper:
+                (bundle / tamper).write_bytes(b'tampered')
+            with patch.object(runpy, 'run_path', return_value=rel_mod):
+                self.ab['_crosscheck_bundle'](
+                    bundle, self.identity, disk_bytes, store_bytes, disk_sectors, android_gib, packed_sha,
+                    files['installer']['sha256'], captured_fw if fw_arg is None else fw_arg, fw_cache)
+
+        check('ok')
+        with self.assertRaises(ValueError):
+            check('missing-role', edit=lambda d: d['files'].pop('stage0'))
+        with self.assertRaises(ValueError):
+            check('swapped-roles', edit=lambda d: d['files'].update(
+                payload=d['files']['stage0'], stage0=d['files']['payload']))
+        with self.assertRaises(ValueError):
+            check('mismatched-root-code', edit=lambda d: d.update(root_code_sha256='f' * 64))
+        with self.assertRaisesRegex(ValueError, 'firmware'):
+            check('bad-fw', fw_arg=[dict(captured_fw[0], sha256='f' * 64), captured_fw[1]])
+        with self.assertRaisesRegex(ValueError, 'digest|size|mismatch'):
+            check('bad-install-sha', edit=lambda d: d['files']['stage0'].update(sha256='0' * 64))
+        with self.assertRaisesRegex(ValueError, 'SHA-256|Size|mismatch'):
+            check('tampered-disk', tamper='stage0.bin')
+        for tag, ver_edit in (
+            ('ver-no-fw', lambda d: d.pop('esp_firmware_sha256')),
+            ('ver-bad-fw', lambda d: d.update(esp_firmware_sha256='f' * 64)),
+            ('ver-bad-proj', lambda d: d.update(project_sha256='f' * 64)),
+            ('ver-bad-disk', lambda d: d.update(disk_bytes=disk_bytes + 4096)),
+            ('ver-bad-version', lambda d: d.update(version='9.9.9')),
+            ('ver-extra-key', lambda d: d.update(extra=1)),
+        ):
+            with self.subTest(tag=tag), self.assertRaisesRegex(
+                ValueError, 'VERSION mismatch in ' if tag == 'ver-bad-version' else r'install\.json/VERSION mismatch'
+            ):
+                check(tag, edit_version=ver_edit)
+
+    def test_assemble_cleans_up_without_publishing_on_early_failure(self):
+        import platform
+        (self.proj / 'VERSION').write_text(self.identity['version'] + '\n', encoding='utf-8')
+        (self.inp / 'dist').mkdir()
+        sums = b'sums-fixture\n'
+        (self.inp / 'dist' / SUM).write_bytes(sums)
+        args = dict(sums_sha256=SHA(sums), manifest_sha256='1' * 64, disk_sha256='2' * 64,
+                    disk_sectors=100000, android_gib=16)
+        for phase, exc in (('hydrate', RuntimeError), ('verify_installer', ValueError)):
+            with self.subTest(phase=phase):
+                def hydrate(dist, p_in, build_out, helpers, *a, **k):
+                    build_out.mkdir(parents=True, exist_ok=True)
+                    (build_out / 'partial').write_bytes(b'tmp')
+                    if phase == 'hydrate':
+                        raise RuntimeError('hydrate boom')
+                def verify_inst(identity, prebuilt, manifest_sha, stage, *a, **k):
+                    (stage / 'partial-inst').write_bytes(b'tmp')
+                    raise ValueError('installer boom')
+                mods = {'build': {'PIN': {'desktop_collection': {'build': '26C62'}}, '_prebuilt_helpers': lambda: {}},
+                        'tablet.py': {}, 'desktop.py': {}, 'apple_trust.py': {},
+                        'prebuilt.py': {'SUMS_NAME': SUM, 'LIMITS': P['LIMITS'], '_identity': lambda _: self.identity, 'hydrate': hydrate},
+                        'firmware_cache.py': {'bundle_inventory': lambda *a, **k: []},
+                        'layout.py': {'disk_capacity_mib': lambda *a, **k: 64, 'macos_bytes': lambda *a, **k: 32 << 20},
+                        'project_identity.py': {'version_parts': lambda v: (v, 'release')}}
+                with patch.object(sys, 'platform', 'linux'), patch.object(platform, 'machine', return_value='aarch64'), \
+                        patch.dict(os.environ, {}, clear=True), patch.object(subprocess, 'check_output', return_value=''), \
+                        patch.dict(self.g, _load_port_modules=lambda: (None, None, None, None),
+                                   _verify_installer=verify_inst), \
+                        patch.object(runpy, 'run_path', side_effect=lambda p: mods[Path(p).name]), \
+                        self.assertRaisesRegex(exc, 'boom'):
+                    self.ab['assemble'](**args)
+                self.assertFalse((self.work / 'bundle').exists())
+                self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_prepare_disk_windows_validation_and_apfsck_cleanup(self):
+        from types import SimpleNamespace
+        gpt, isc_b, gap = b'G' * 512, b'I' * 512 + b'J' * 512, b'X' * 512
+        main_b, gpt_bak = b'M' * 512 + b'N' * 512 + b'O' * 512, b'B' * 512
+        raw = gpt + isc_b + gap + main_b + gpt_bak
+        src = self.inp / 'disk.img'
+        src.write_bytes(raw)
+        uuids = {'iSCPreboot': 'u-ip', 'xART': 'u-xa', 'Data': 'u-da', 'Preboot': 'u-pr', 'VM': 'u-vm'}
+        bv = SimpleNamespace(UUID=uuids)
+        tg = SimpleNamespace(VOLUME_ROLES={'System': 0x1, 'Data': 0x40, 'Preboot': 0x10, 'VM': 0x8})
+        vt = SimpleNamespace(ROLES={'P': 0x10, 'X': 0x40})
+        tools = SimpleNamespace(mkapfs=lambda: Path('/tools/mkapfs'), apfsck=lambda: Path('/tools/apfsck'))
+        seq, last = 0, {}
+
+        def make_layout():
+            return {
+                'isc': {'offset': 512, 'size': 1024, 'volumes': [
+                    {'role': 0x10, 'uuid': 'u-ip'}, {'role': 0x40, 'uuid': 'u-xa'}]},
+                'main': {'offset': 2048, 'size': 1536, 'volumes': [
+                    {'role': 0x1, 'uuid': 'u-sy', 'group': 'u-da'}, {'role': 0x40, 'uuid': 'u-da', 'group': 'u-da'},
+                    {'role': 0x10, 'uuid': 'u-pr', 'group': None}, {'role': 0x8, 'uuid': 'u-vm', 'group': None}]},
+            }
+
+        def run_prep(*, gpt_spec=None, layout=None, cp_corrupt=False, second_exc=None):
+            nonlocal seq
+            seq += 1
+            scan = self.root / f'scan-{seq}'
+            scan.mkdir()
+            lay = make_layout() if layout is None else layout
+            sd = SimpleNamespace(
+                ISC_VOLUMES={'iSCPreboot': 'P', 'xART': 'X'}, volume_tools=lambda: vt,
+                gpt=lambda n: [(0, gpt), (3584, gpt_bak)] if gpt_spec is None else gpt_spec,
+                volumes=lambda d, mk: lay)
+            dd_calls, checked, windows = [], [], []
+            last.update(scan=scan, dd=dd_calls, checked=checked, windows=windows)
+
+            def fake_run(cmd, **kw):
+                self.assertTrue(kw.get('check'))
+                if cmd[0] == 'cp':
+                    self.assertEqual(cmd[:3], ['cp', '--sparse=always', '--'])
+                    data = Path(cmd[3]).read_bytes()
+                    Path(cmd[4]).write_bytes(data[:-1] + b'Z' if cp_corrupt else data)
+                elif cmd[0] == 'dd':
+                    kv = dict(a.split('=', 1) for a in cmd[1:])
+                    self.assertEqual((kv['bs'], kv['iflag'], kv['conv'], kv['status']),
+                                     ('1048576', 'skip_bytes,count_bytes', 'sparse,excl', 'none'))
+                    dst, skip, count = Path(kv['of']), int(kv['skip']), int(kv['count'])
+                    self.assertFalse(dst.exists())
+                    dd_calls.append((dst.name, skip, count))
+                    dst.write_bytes(Path(kv['if']).read_bytes()[skip:skip + count])
+                elif cmd[0] == str(tools.apfsck()):
+                    self.assertEqual(kw.get('timeout'), 600)
+                    win = Path(cmd[1])
+                    checked.append((win.name, win.read_bytes()))
+                    windows.append(win)
+                    if second_exc is not None and len(checked) == 2:
+                        raise second_exc
+                else:
+                    raise AssertionError(f'unexpected command: {cmd}')
+
+            with patch.object(subprocess, 'run', side_effect=fake_run):
+                return self.ab['_prepare_disk'](sd, bv, tg, tools, len(raw), SHA(raw), scan)
+
+        work_disk, got_layout = run_prep()
+        self.assertEqual((work_disk, work_disk.read_bytes(), got_layout), (last['scan'] / 'disk.img', raw, make_layout()))
+        self.assertEqual(last['dd'], [('isc.img', 512, 1024), ('main.img', 2048, 1536)])
+        self.assertEqual(last['checked'], [('isc.img', isc_b), ('main.img', main_b)])
+        self.assertTrue(all(not w.exists() for w in last['windows']) and not list(last['scan'].glob('.apfsck-*')))
+        work_disk.write_bytes(b'mutated')
+        self.assertEqual(src.read_bytes(), raw)
+        with self.assertRaisesRegex(ValueError, 'digest'):
+            run_prep(cp_corrupt=True)
+        with self.assertRaisesRegex(ValueError, 'GPT mismatch'):
+            run_prep(gpt_spec=[(0, gpt), (3584, b'Z' * 512)])
+        bad_isc, bad_grp, bad_role = make_layout(), make_layout(), make_layout()
+        bad_isc['isc']['volumes'][0]['role'] = 0x99
+        bad_grp['main']['volumes'][0]['group'] = 'u-wrong'
+        bad_role['main']['volumes'][3]['role'] = 0x99
+        for lay, pat in ((bad_isc, 'iSC volume'), (bad_grp, 'main container'), (bad_role, 'main container')):
+            with self.assertRaisesRegex(ValueError, pat):
+                run_prep(layout=lay)
+        for exc in (subprocess.CalledProcessError(1, ['apfsck']), subprocess.TimeoutExpired(['apfsck'], 600)):
+            with self.assertRaises(type(exc)):
+                run_prep(second_exc=exc)
+            self.assertEqual([n for n, _ in last['checked']], ['isc.img', 'main.img'])
+            self.assertTrue(all(not w.exists() for w in last['windows']) and not list(last['scan'].glob('.apfsck-*')))
+        self.assertEqual(src.read_bytes(), raw)
+
+
 if __name__ == '__main__':
     unittest.main()
