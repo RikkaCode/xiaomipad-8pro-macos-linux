@@ -26,6 +26,7 @@ sys.path.insert(0, str(REPO / 'image'))
 import apfs_vm  # noqa: E402
 import build_volumes  # noqa: E402
 import system_disk  # noqa: E402
+import trust_gate  # noqa: E402
 
 
 class IscVolumeLimitTests(unittest.TestCase):
@@ -1791,6 +1792,399 @@ class Arm64VolumesIntegrationTests(unittest.TestCase):
                 if work.is_dir():
                     for log_file in work.glob('*.log'):
                         (log_dir / log_file.name).write_bytes(log_file.read_bytes())
+
+
+class Arm64InventoryTests(unittest.TestCase):
+    def _make_inventory_tools(self, root):
+        root = Path(root).resolve()
+        kit, lock = _write_arm64_kit(root)
+        scanner = root / 'macho-inventory'
+        scanner_bytes = _fake_elf(tail=b'macho-inventory')
+        scanner.write_bytes(scanner_bytes)
+        scanner_sha = hashlib.sha256(scanner_bytes).hexdigest()
+        with patch.object(apfs_vm, 'ARM64_LOCK', lock):
+            tools = apfs_vm.Arm64InventoryTools(root / 'vm-work', kit, scanner, scanner_sha)
+        return tools, kit, lock, scanner, scanner_sha
+
+    def _fake_machinv(self, entries):
+        chunks = [b'MACHINV1']
+        expected = []
+        for path, cpu, sub, kind, tag in entries:
+            cd = bytearray(44)
+            struct.pack_into('>II', cd, 0, 0xFADE0C02, 44)
+            cd[37] = 2
+            cd[38:44] = tag.ljust(6, b'\0')[:6]
+            cdhash = hashlib.sha256(cd).digest()[:20].hex()
+            sig = struct.pack('>IIIII', 0xFADE0CC0, 20 + len(cd), 1, 0, 20) + bytes(cd)
+            name_b = path.encode('utf-8')
+            chunks.append(struct.pack('<5I', len(name_b), cpu, sub, kind, len(sig)) + name_b + sig)
+            expected.append(dict(path=path, cpu=cpu, subtype=sub, filetype=kind, hash_type=2, cdhash=cdhash))
+        chunks.append(struct.pack('<5I', 0, 0, 0, 0, 0))
+        return b''.join(chunks), expected
+
+    @staticmethod
+    def _drive_file(drive_arg):
+        return re.search(r'file=((?:[^,]|,,)+),format=raw', drive_arg).group(1).replace(',,', ',')
+
+    def test_arm64_inventory_tools_validation_staging_and_preexisting_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tools, kit, lock, scanner, scanner_sha = self._make_inventory_tools(root)
+            self.assertIsInstance(tools, apfs_vm.Arm64VolumeTools)
+            self.assertIsInstance(tools, apfs_vm.Arm64Tools)
+            scanner_bytes = scanner.read_bytes()
+
+            # Malformed digests, architectures, and paths rejected at construction.
+            wrong_sha = ('0' if scanner_sha[0] != '0' else '1') + scanner_sha[1:]
+            for label, bad_sha in (
+                ('wrong_sha', wrong_sha),
+                ('upper_sha', scanner_sha.upper()),
+                ('short_sha', scanner_sha[:-1]),
+                ('non_hex', 'g' * 64),
+                ('empty_sha', ''),
+                ('none_sha', None),
+                ('int_sha', 123),
+            ):
+                with self.subTest(digest=label), patch.object(apfs_vm, 'ARM64_LOCK', lock), \
+                     self.assertRaises(apfs_vm.Failed):
+                    apfs_vm.Arm64InventoryTools(root / 'bad-work', kit, scanner, bad_sha)
+
+            for label, payload in (
+                ('x86_64_elf', _fake_elf(machine=62)),
+                ('big_endian_elf', _fake_elf(endian=2)),
+                ('raw_image', _fake_arm64_image()),
+                ('non_elf', b'#!/bin/sh\nexit 0\n'),
+            ):
+                with self.subTest(arch=label):
+                    bad = root / f'bad-{label}'
+                    bad.write_bytes(payload)
+                    with patch.object(apfs_vm, 'ARM64_LOCK', lock), self.assertRaises(apfs_vm.Failed):
+                        apfs_vm.Arm64InventoryTools(root / 'bad-work', kit, bad, hashlib.sha256(payload).hexdigest())
+
+            for label, bad_path in (('missing', root / 'missing-scanner'), ('dir', root)):
+                with self.subTest(path=label), patch.object(apfs_vm, 'ARM64_LOCK', lock), \
+                     self.assertRaises(apfs_vm.Failed):
+                    apfs_vm.Arm64InventoryTools(root / 'bad-work', kit, bad_path, scanner_sha)
+
+            d0, d1, d2 = root / 'd0.img', root / 'd1.img', root / 'd2.img'
+            for p in (d0, d1, d2):
+                p.write_bytes(bytes(16384))
+            d0_hard, d0_sym = root / 'd0-hard.img', root / 'd0-sym.img'
+            os.link(d0, d0_hard)
+            os.symlink(d0, d0_sym)
+            scanner_copy = root / 'scanner-copy'
+            scanner_copy.write_bytes(scanner_bytes)
+            inv_bin = {'/usr/bin/macho-inventory': scanner}
+
+            # Pre-existing ARM64 modes still reject the scanner binary.
+            with patch.object(apfs_vm, 'ARM64_LOCK', lock):
+                base_arm = apfs_vm.Arm64Tools(root / 'base-work', kit)
+                vol_arm = apfs_vm.Arm64VolumeTools(root / 'vol-work', kit)
+            for label, mode_tools in (('Arm64Tools', base_arm), ('Arm64VolumeTools', vol_arm)):
+                with self.subTest(preexisting=label):
+                    with self.assertRaises(apfs_vm.Failed):
+                        apfs_vm.initramfs(mode_tools, 'true\n', root / f'{label}.initramfs', binaries=inv_bin)
+                    with self.assertRaises(apfs_vm.Failed):
+                        apfs_vm.job(mode_tools, 'rej', 'true\n', [(d0, False), (d1, True)],
+                                    root / f'{label}.log', binaries=inv_bin)
+
+            # Real apfs_vm.job staging fakes: valid unwindowed and disk-0 windowed invocations.
+            work = tools.work.parent
+            archive = work / 'inv.initramfs'
+
+            def run_real_stage(spec, *, ranges=None, binaries=inv_bin, rc=0, output=apfs_vm.OK + '\n',
+                               timeout_exc=False, cpio_fail=False):
+                staged, seen = {}, {}
+
+                def fake_find(_cmd, cwd):
+                    for item in Path(cwd).rglob('*'):
+                        if item.is_file() and not item.is_symlink():
+                            staged[item.relative_to(cwd).as_posix()] = (item.stat().st_mode & 0o777, item.read_bytes())
+                    return b'.\0'
+
+                def fake_run(cmd, stdout, **kw):
+                    if cmd[0] == 'cpio':
+                        if cpio_fail:
+                            stdout.write(b'partial')
+                            stdout.flush()
+                            raise subprocess.CalledProcessError(2, cmd)
+                        stdout.write(b'cpio')
+                        return subprocess.CompletedProcess(cmd, 0)
+                    seen['cmd'] = cmd
+                    seen['timeout'] = kw['timeout']
+                    if timeout_exc:
+                        raise subprocess.TimeoutExpired(cmd, kw['timeout'])
+                    stdout.write(output)
+                    return subprocess.CompletedProcess(cmd, rc)
+
+                with patch.object(apfs_vm.subprocess, 'check_output', fake_find), \
+                     patch.object(apfs_vm.subprocess, 'run', fake_run):
+                    out = apfs_vm.job(tools, 'inv', '/usr/bin/macho-inventory /image/OS > /dev/vdb\n', spec,
+                                      root / 'inv.log', memory_mib=ARM64_MEMORY_MIB, cpus=ARM64_CPUS,
+                                      timeout=5, ranges=ranges, binaries=binaries)
+                return out, staged, seen
+
+            for label, rng in (('no_window', None), ('window_disk0', {0: (4096, 8192)})):
+                with self.subTest(valid=label):
+                    out, staged, seen = run_real_stage([(d0, False), (d1, True)], ranges=rng)
+                    self.assertIn(apfs_vm.OK, out)
+                    self.assertEqual(seen['timeout'], 5)
+                    self.assertFalse(archive.exists())
+                    self.assertEqual(staged['usr/bin/macho-inventory'], (0o755, scanner_bytes))
+                    cmd = seen['cmd']
+                    drives = [cmd[i + 1] for i, a in enumerate(cmd) if a == '-drive']
+                    devs = [cmd[i + 1] for i, a in enumerate(cmd) if a == '-device']
+                    self.assertEqual((len(drives), len(devs)), (2, 2))
+                    self.assertTrue('readonly=on' in drives[0] and self._drive_file(drives[0]) == str(d0))
+                    self.assertTrue('readonly=off' in drives[1] and self._drive_file(drives[1]) == str(d1))
+                    self.assertNotIn('offset=', drives[1])
+                    self.assertNotIn('size=', drives[1])
+                    if rng is None:
+                        self.assertNotIn('offset=', drives[0])
+                        self.assertNotIn('size=', drives[0])
+                    else:
+                        self.assertTrue('offset=4096' in drives[0] and 'size=8192' in drives[0])
+                    self.assertTrue('serial=apfs0' in devs[0] and 'serial=apfs1' in devs[1])
+                    job_sh = staged['job.sh'][1].decode()
+                    self.assertIn('/sys/block/vda/ro', job_sh)
+                    self.assertIn('/sys/block/vdb/ro', job_sh)
+
+            # Invalid binaries, disk order/modes, RO aliases, windows, and extra args rejected cleanly.
+            valid_disks = [(d0, False), (d1, True)]
+            bad_cases = (
+                ('bad_guest_tmp', valid_disks, None, {'/tmp/macho-inventory': scanner}),
+                ('bad_guest_hostpath', valid_disks, None, {str(scanner): scanner}),
+                ('bad_guest_generic', valid_disks, None, {'/usr/bin/x': kit / 'tar'}),
+                ('bad_src_kit', valid_disks, None, {'/usr/bin/macho-inventory': kit / 'tar'}),
+                ('bad_src_copy', valid_disks, None, {'/usr/bin/macho-inventory': scanner_copy}),
+                ('extra_apfsck', valid_disks, None, {'/usr/bin/macho-inventory': scanner, '/usr/bin/apfsck': tools.apfsck()}),
+                ('extra_bin', valid_disks, None, {'/usr/bin/macho-inventory': scanner, '/usr/bin/x': kit / 'tar'}),
+                ('one_disk_ro', [(d0, False)], None, inv_bin),
+                ('one_disk_rw', [(d0, True)], None, inv_bin),
+                ('three_disks', [(d0, False), (d1, True), (d2, False)], None, inv_bin),
+                ('wrong_order', [(d1, True), (d0, False)], None, inv_bin),
+                ('both_ro', [(d0, False), (d1, False)], None, inv_bin),
+                ('both_rw', [(d0, True), (d1, True)], None, inv_bin),
+                ('non_reg_0', [(root, False), (d1, True)], None, inv_bin),
+                ('non_reg_1', [(d0, False), (root, True)], None, inv_bin),
+                ('ro_rw_same', [(d0, False), (d0, True)], None, inv_bin),
+                ('ro_rw_hard', [(d0, False), (d0_hard, True)], None, inv_bin),
+                ('ro_rw_sym', [(d0, False), (d0_sym, True)], None, inv_bin),
+                ('window_disk1', valid_disks, {1: (0, 4096)}, inv_bin),
+                ('window_both', valid_disks, {0: (0, 4096), 1: (0, 4096)}, inv_bin),
+                ('window_align', valid_disks, {0: (1, 4096)}, inv_bin),
+                ('window_eof', valid_disks, {0: (12288, 8192)}, inv_bin),
+            )
+            for label, spec, rng, bins in bad_cases:
+                with self.subTest(bad=label), self.assertRaises(apfs_vm.Failed):
+                    run_real_stage(spec, ranges=rng, binaries=bins)
+                self.assertFalse(archive.exists())
+
+            # Failure cleanup on cpio error, guest failure, and timeout.
+            with self.subTest(fail='cpio'), self.assertRaises(subprocess.CalledProcessError):
+                run_real_stage(valid_disks, cpio_fail=True)
+            self.assertEqual({p.name for p in work.iterdir()}, {'tools'})
+            with self.subTest(fail='guest_rc1'), self.assertRaises(apfs_vm.Failed):
+                run_real_stage(valid_disks, rc=1, output='APFS-JOB-FAILED 1\n')
+            self.assertFalse(archive.exists())
+            with self.subTest(fail='timeout'), self.assertRaisesRegex(apfs_vm.Failed, 'no result in 5 s'):
+                run_real_stage(valid_disks, timeout_exc=True)
+            self.assertFalse(archive.exists())
+
+            # Scanner alias protection blocks writable disk, log, and initramfs aliases before staging.
+            img_path, alias_link, ok_log = work / 'scan-alias.initramfs', root / 'scan-alias.link', root / 'scan-ok.log'
+            alias_cases = (
+                ('rw_direct', [(d0, False), (scanner, True)], ok_log, None),
+                ('rw_hard', [(d0, False), (alias_link, True)], ok_log, ('hard', alias_link)),
+                ('rw_sym', [(d0, False), (alias_link, True)], ok_log, ('sym', alias_link)),
+                ('log_direct', valid_disks, scanner, None),
+                ('log_hard', valid_disks, alias_link, ('hard', alias_link)),
+                ('log_sym', valid_disks, alias_link, ('sym', alias_link)),
+                ('initramfs_hard', valid_disks, ok_log, ('hard', img_path)),
+                ('initramfs_sym', valid_disks, ok_log, ('sym', img_path)),
+            )
+            for label, spec, log_path, link_spec in alias_cases:
+                with self.subTest(scanner_alias=label):
+                    try:
+                        if link_spec is not None:
+                            kind, dst = link_spec
+                            (os.link if kind == 'hard' else os.symlink)(scanner, dst)
+                        with patch.object(apfs_vm, 'initramfs', side_effect=AssertionError('must not stage')) as m_init, \
+                             patch.object(apfs_vm.subprocess, 'run', side_effect=AssertionError('must not launch')) as m_run:
+                            with self.assertRaises(apfs_vm.Failed):
+                                apfs_vm.job(tools, 'scan-alias', 'true\n', spec, log_path, binaries=inv_bin)
+                        m_init.assert_not_called()
+                        m_run.assert_not_called()
+                        self.assertEqual(scanner.read_bytes(), scanner_bytes)
+                        self.assertFalse(ok_log.exists())
+                    finally:
+                        if link_spec is not None:
+                            link_spec[1].unlink(missing_ok=True)
+
+    def test_trust_gate_scan_arm64_inventory_serial_and_failure_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tools, kit, lock, scanner, scanner_sha = self._make_inventory_tools(root)
+            scanner_bytes = scanner.read_bytes()
+            disk = root / 'system.img'
+            disk.write_bytes(bytes(16384))
+            seed = root / 'data-seed.img'
+            seed.write_bytes(b'seed-content')
+            raw_proj = b'PROJ' + bytes(4096 - 4)
+            packed = root / 'project.packed'
+            packed.write_bytes(struct.pack('<8sIIQQQQ', b'DBRDISK1', 1, 4096, 4096, 1, 0, 4096) + raw_proj)
+            layout = {
+                'main': {
+                    'offset': 4096,
+                    'size': 8192,
+                    'volumes': [
+                        {'index': 0, 'role': 0x1},
+                        {'index': 1, 'role': 0x40},
+                        {'index': 2, 'role': 0x10},
+                        {'index': 3, 'role': 0x8},
+                    ],
+                }
+            }
+
+            per_label_specs = {
+                'OS': [('/image/OS/usr/bin/os-tool', 0x100000C, 0, 2, b'os0001')],
+                'Preboot': [('/image/Preboot/Cryptexes/OS/bin/pre-tool', 0x100000C, 0, 2, b'pr0002')],
+                'Data': [('/image/Data/Library/data-tool', 0x100000C, 0, 2, b'da0003')],
+                'Project': [('/image/Project/usr/local/bin/proj-tool', 0x100000C, 0, 2, b'pj0004')],
+            }
+            per_label_blobs, expected_records = {}, []
+            for label in ('OS', 'Preboot', 'Data', 'Project'):
+                blob, recs = self._fake_machinv(per_label_specs[label])
+                per_label_blobs[label] = blob
+                expected_records.extend(recs)
+
+            orig_binaries = apfs_vm._binaries
+            scan_work = root / 'scan-work'
+            calls = []
+            pending = {}
+
+            def make_fakes(fail_on=None):
+                def fake_find(_cmd, cwd):
+                    self.assertIs(apfs_vm._binaries, orig_binaries)
+                    stage = Path(cwd)
+                    pending['scanner'] = (
+                        (stage / 'usr/bin/macho-inventory').stat().st_mode & 0o777,
+                        (stage / 'usr/bin/macho-inventory').read_bytes(),
+                    )
+                    pending['script'] = (stage / 'job.sh').read_text()
+                    return b'.\0'
+
+                def fake_run(cmd, stdout, **kw):
+                    self.assertIs(apfs_vm._binaries, orig_binaries)
+                    if cmd[0] == 'cpio':
+                        stdout.write(b'cpio')
+                        return subprocess.CompletedProcess(cmd, 0)
+                    drives = [cmd[i + 1] for i, a in enumerate(cmd) if a == '-drive']
+                    script = pending['script']
+                    label = next(lbl for lbl in ('OS', 'Preboot', 'Data', 'Project') if f'/image/{lbl}' in script)
+                    calls.append(dict(
+                        label=label, drives=drives, timeout=kw['timeout'],
+                        scanner=pending['scanner'], script=script,
+                        in_file=self._drive_file(drives[0]), out_file=self._drive_file(drives[1]),
+                    ))
+                    if label == fail_on:
+                        stdout.write('APFS-JOB-FAILED 1\n')
+                        return subprocess.CompletedProcess(cmd, 1)
+                    with open(self._drive_file(drives[1]), 'r+b') as out:
+                        out.write(per_label_blobs[label])
+                    stdout.write(apfs_vm.OK + '\n')
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                return fake_find, fake_run
+
+            fake_find, fake_run = make_fakes()
+            with patch.object(apfs_vm.subprocess, 'check_output', fake_find), \
+                 patch.object(apfs_vm.subprocess, 'run', fake_run):
+                inventory = trust_gate.scan(
+                    disk, seed, scan_work, scanner, project_image=packed, tools=tools, layout=layout,
+                )
+
+            self.assertIs(apfs_vm._binaries, orig_binaries)
+            self.assertEqual([c['label'] for c in calls], ['OS', 'Preboot', 'Data', 'Project'])
+            self.assertEqual(len({c['out_file'] for c in calls}), 4)
+            expected_vols = {'OS': 0, 'Preboot': 2, 'Data': 1}
+            for call in calls:
+                label = call['label']
+                self.assertEqual(call['timeout'], 1800)
+                self.assertEqual(call['scanner'], (0o755, scanner_bytes))
+                self.assertEqual(len(call['drives']), 2)
+                self.assertIn('readonly=on', call['drives'][0])
+                self.assertTrue('readonly=off' in call['drives'][1]
+                                and 'offset=' not in call['drives'][1] and 'size=' not in call['drives'][1])
+                self.assertIn('/usr/bin/macho-inventory', call['script'])
+                self.assertNotIn(str(scanner), call['script'])
+                self.assertIn('/dev/vda', call['script'])
+                self.assertIn('/dev/vdb', call['script'])
+                if label in expected_vols:
+                    self.assertEqual(call['in_file'], str(disk))
+                    self.assertTrue('offset=4096' in call['drives'][0] and 'size=8192' in call['drives'][0])
+                    self.assertIn(f'ro,vol={expected_vols[label]}', call['script'])
+                else:
+                    self.assertNotEqual(call['in_file'], str(disk))
+                    self.assertTrue('offset=' not in call['drives'][0] and 'size=' not in call['drives'][0])
+                    self.assertNotIn('ro,vol=', call['script'])
+
+            self.assertEqual(inventory['records'], expected_records)
+            self.assertEqual(inventory['seed_sha256'], trust_gate.file_sha256(seed))
+            self.assertEqual(inventory['project_sha256'], trust_gate.file_sha256(packed))
+            self.assertEqual(json.loads((scan_work / 'inventory.json').read_text()), inventory)
+            root_inv = json.loads((scan_work / 'root-inventory.json').read_text())
+            self.assertEqual(root_inv['records'], expected_records[:3])
+            self.assertTrue((scan_work / 'non-user-executable.json').is_file())
+            self.assertEqual(list(tools.work.parent.glob('*.initramfs')), [])
+            self.assertEqual(list(scan_work.glob('*.initramfs')), [])
+            self.assertEqual(list(scan_work.glob('scan-*.img')), [])
+
+            # Reused inventory, wrong scanner, and pre-existing ARM64 tools are rejected without running a guest.
+            reuse_file = root / 'reuse.json'
+            reuse_file.write_text((scan_work / 'root-inventory.json').read_text())
+            other_scanner = root / 'other-scanner'
+            other_scanner.write_bytes(scanner_bytes)
+            with patch.object(apfs_vm, 'ARM64_LOCK', lock):
+                base_arm = apfs_vm.Arm64Tools(root / 'scan-base-work', kit)
+                vol_arm = apfs_vm.Arm64VolumeTools(root / 'scan-vol-work', kit)
+            def no_qemu_run(cmd, stdout, **kw):
+                if cmd[0] == 'cpio':
+                    stdout.write(b'cpio')
+                    return subprocess.CompletedProcess(cmd, 0)
+                raise AssertionError(f'must not launch guest: {cmd}')
+
+            for label, kwargs in (
+                ('reused_inventory', dict(scanner=scanner, tools=tools, root_inventory=reuse_file)),
+                ('wrong_scanner', dict(scanner=other_scanner, tools=tools)),
+                ('arm64_tools', dict(scanner=scanner, tools=base_arm)),
+                ('arm64_volume_tools', dict(scanner=scanner, tools=vol_arm)),
+            ):
+                rej_work = root / f'rej-{label}'
+                with self.subTest(reject=label), \
+                     patch.object(apfs_vm.subprocess, 'check_output', return_value=b'.\0'), \
+                     patch.object(apfs_vm.subprocess, 'run', no_qemu_run):
+                    with self.assertRaises((apfs_vm.Failed, ValueError)):
+                        trust_gate.scan(disk, seed, rej_work, project_image=packed, layout=layout, **kwargs)
+                self.assertIs(apfs_vm._binaries, orig_binaries)
+                self.assertEqual(list(kwargs['tools'].work.parent.glob('*.initramfs')), [])
+                self.assertEqual(list(rej_work.glob('scan-*.img')) if rej_work.exists() else [], [])
+
+            # Mid-scan failure cleans up initramfs and unpacked project image, leaving no output inventory JSON.
+            fail_work = root / 'fail-work'
+            calls.clear()
+            fail_find, fail_run = make_fakes(fail_on='Preboot')
+            with patch.object(apfs_vm.subprocess, 'check_output', fail_find), \
+                 patch.object(apfs_vm.subprocess, 'run', fail_run):
+                with self.assertRaises(apfs_vm.Failed):
+                    trust_gate.scan(disk, seed, fail_work, scanner, project_image=packed, tools=tools, layout=layout)
+            self.assertIs(apfs_vm._binaries, orig_binaries)
+            self.assertEqual([c['label'] for c in calls], ['OS', 'Preboot'])
+            self.assertEqual(list(tools.work.parent.glob('*.initramfs')), [])
+            self.assertEqual(list(fail_work.glob('*.initramfs')), [])
+            self.assertEqual(list(fail_work.glob('scan-*.img')), [])
+            self.assertFalse((fail_work / 'inventory.json').exists())
+            self.assertFalse((fail_work / 'root-inventory.json').exists())
 
 
 if __name__ == '__main__':
