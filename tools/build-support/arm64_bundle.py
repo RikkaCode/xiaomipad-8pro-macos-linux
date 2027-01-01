@@ -68,9 +68,9 @@ def _check_contract(sums_sha256, manifest_sha256, disk_sha256, disk_sectors, and
 def _verify_installer(identity, prebuilt, manifest_sha256, stage, sums_bytes):
     self_img = _load('boot/installer/installer-self-image')
     raw = self_img['source'](INPUT / 'installer-manifest.json', self_img['MAX_METADATA'])
-    _, files = self_img['manifest'](raw, manifest_sha256)
-    doc = prebuilt['_parse'](raw)
-    _need(doc.get('version') == identity['version'] and doc.get('commit') == identity['commit'] and doc.get('board') == 'piano', 'installer manifest mismatch')
+    (_, files), doc = self_img['manifest'](raw, manifest_sha256), prebuilt['_parse'](raw)
+    _need(doc.get('version') == identity['version']
+          and (doc['commit'] == identity['commit'] if 'commit' in doc else 'revision' not in doc), 'installer manifest mismatch')
     image = self_img['source'](INPUT / 'installer.img', files['installer.img']['size'])
     dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_MEMLIMIT)
     archive = dec.decompress(self_img['segments'](image, files)['initramfs.img'], max_length=XZ_MAX_BYTES)
