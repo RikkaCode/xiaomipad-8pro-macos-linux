@@ -33,7 +33,7 @@ import tarfile
 import tempfile
 import tomllib
 
-from apfs_vm import HERE, Tools, job, q, run, volume_job
+from apfs_vm import ARM64_APFSCK_GUEST, Arm64VolumeTools, HERE, Tools, job, q, run, volume_job
 sys.path.insert(0, str(HERE.parent / 'tools'))
 from packed_ramdisk import pack
 import seed_settings as seed
@@ -203,11 +203,12 @@ def check(tools, disk, layout, work=None):
     """The pinned apfsck over both containers of the disk, in the guest (each container is a window of the disk)."""
     work = work or tools.work.parent
     apfsck = tools.apfsck()
-    script = ''.join(f'status=0; {q(apfsck)} {device} || status=$?; echo "apfsck {name}: $status"\n'
+    guest_apfsck = ARM64_APFSCK_GUEST if isinstance(tools, Arm64VolumeTools) else str(apfsck)
+    script = ''.join(f'status=0; {q(guest_apfsck)} {device} || status=$?; echo "apfsck {name}: $status"\n'
                      for device, name in (('/dev/vda', 'isc'), ('/dev/vdb', 'main')))
     windows = {i: (layout[name]['offset'], layout[name]['size']) for i, name in enumerate(('isc', 'main'))}
     text = job(tools, 'apfsck', script, [(disk, False), (disk, False)], work/'apfsck.log', ranges=windows,
-               binaries={str(apfsck): apfsck})
+               binaries={guest_apfsck: apfsck})
     if re.findall(r'apfsck (isc|main): (\d+)', text) != [('isc', '0'), ('main', '0')]:
         raise RuntimeError(f'apfsck found errors in the system disk (log {work / "apfsck.log"})')
 
@@ -217,10 +218,23 @@ def system(tools, disk, size, image, recipe, in_system, tmp=None, grown=None):
     container is in place), GROWN the bytes its main container has until system_disk.finish, and TMP a scratch directory; the
     check then waits for finish()."""
     tmp = tmp or disk.parent
-    layout = system_disk.assemble(image('OS'), disk, size, UUID, tools.mkapfs(), grown, tmp)
+    if isinstance(tools, Arm64VolumeTools):
+        if grown is not None:
+            raise ValueError('Arm64VolumeTools does not support in-place disk assembly')
+        if os.path.lexists(disk):
+            raise ValueError(f'Arm64VolumeTools output disk already exists: {disk}')
+        os_image = image('OS')
+        if os_image is None or not Path(os_image).is_file():
+            raise ValueError(f'Arm64VolumeTools requires a regular OS image file: {os_image}')
+        _, (_, main_size) = system_disk.geometry(size)
+        if not (0 < Path(os_image).stat().st_size < main_size):
+            raise ValueError(f'Arm64VolumeTools OS image must be non-empty and smaller than main partition ({main_size} bytes): {os_image}')
+    else:
+        os_image = image('OS')
+    layout = system_disk.assemble(os_image, disk, size, UUID, tools.mkapfs(), grown, tmp)
     container = (disk, layout['main']['offset'], grown or layout['main']['size'])
     cryptexes(tools, container, image('Cryptex1,SystemOS'), image('Cryptex1,AppOS'), in_system)
-    stage_data(tools, container, image('OS'), tmp, recipe)
+    stage_data(tools, container, os_image if isinstance(tools, Arm64VolumeTools) else image('OS'), tmp, recipe)
     if grown:
         return layout
     check(tools, disk, layout)
