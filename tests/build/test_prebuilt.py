@@ -774,13 +774,16 @@ class Arm64BundleTests(Temporary):
         self.root = self.root.resolve()
         self.ab = runpy.run_path(str(SUPPORT / 'arm64_bundle.py'))
         self.g = self.ab['assemble'].__globals__
+        self.installer_build = runpy.run_path(str(ROOT / 'tools/installer-build'))
+        self._export_seq = 0
         self.proj, self.port, self.inp, self.work = [self.root / n for n in ('project', 'port', 'input', 'work')]
         for path in (self.proj, self.port, self.inp, self.work):
             path.mkdir()
         self.build_link = self.root / 'build'
         self.build_link.symlink_to(self.work / 'build')
         self.identity = dict(schema=1, board='piano', profile='esp-persistent', keyless=True, vendor_firmware=False,
-                             project='counhopig/xiaomipad-8pro-macos-linux', version='2.4.6', commit='a' * 40,
+                             project='counhopig/xiaomipad-8pro-macos-linux',
+                             version=(ROOT / 'VERSION').read_text(encoding='utf-8').strip(), commit='a' * 40,
                              components={})
         self.enterContext(patch.dict(self.g, PROJECT=self.proj, PORT=self.port, INPUT=self.inp,
                                      WORK=self.work, BUILD_LINK=self.build_link))
@@ -822,6 +825,9 @@ class Arm64BundleTests(Temporary):
                 self.ab['_check_contract'](*valid)
 
     def _write_installer_inputs(self, initramfs, *, overrides=None, drop=()):
+        self._export_seq += 1
+        export_dir = self.root / f'installer-export-{self._export_seq}'
+        export_dir.mkdir()
         kernel = bytearray(64)
         kernel[:2], kernel[16:24], kernel[56:60] = b'MZ', (64).to_bytes(8, 'little'), b'ARM\x64'
         dtb = struct.pack('>II', 0xd00dfeed, 40) + bytes(32)
@@ -832,17 +838,71 @@ class Arm64BundleTests(Temporary):
         struct.pack_into('<II', hdr, 1644, 1660, len(dtb))
         pad = lambda b: b + bytes((-len(b)) % 4096)
         image = bytes(hdr) + pad(bytes(kernel)) + pad(initramfs) + pad(dtb)
-        parts = {'installer.img': image, 'Image': bytes(kernel), 'initramfs.img': initramfs,
-                 'piano.dtb': dtb, 'cmdline': cmdline + b'\n'}
-        doc = dict(format=1, board='piano', version=self.identity['version'], commit=self.identity['commit'],
-                   files={k: dict(size=len(v), sha256=SHA(v)) for k, v in parts.items()})
-        doc.update(overrides or {})
-        for key in drop:
-            doc.pop(key, None)
-        raw = P['_json'](doc)
+        parts = {'Image': bytes(kernel), 'initramfs.img': initramfs, 'piano.dtb': dtb, 'cmdline': cmdline + b'\n'}
+        with redirect_stdout(io.StringIO()):
+            self.installer_build['exports'](export_dir, 900, create=True)(image, image, len(kernel), parts)
+        raw = (export_dir / 'installer-manifest.json').read_bytes()
+        if overrides or drop:
+            doc = json.loads(raw)
+            doc.update(overrides or {})
+            for key in drop:
+                doc.pop(key, None)
+            raw = P['_json'](doc)
         (self.inp / 'installer.img').write_bytes(image)
         (self.inp / 'installer-manifest.json').write_bytes(raw)
         return image, SHA(raw)
+
+    def _newc_xz(self, members):
+        import lzma
+        self._export_seq += 1
+        tree = self.root / f'initramfs-{self._export_seq}'
+        for rel, data in members.items():
+            path = tree / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        cpio_path = self.root / f'initramfs-{self._export_seq}.cpio'
+        self.installer_build['newc'](tree, cpio_path)
+        return lzma.compress(cpio_path.read_bytes(), format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32)
+
+    def _write_bundle(self, bundle, rel_mod, captured_fw, fw_blobs, *, disk_bytes=64 << 20, store_bytes=32 << 20,
+                      disk_sectors=100000, android_gib=16, packed_sha=None, root_code_sha=None,
+                      installer_bytes=None, edit=None, edit_version=None, tamper=None):
+        packed_sha = packed_sha or SHA(b'proj')
+        root_code_sha = root_code_sha or SHA(b'root-code')
+        roles = {'payload': 'BOOT.BIN', 'installer': 'installer.img', 'stage0': 'stage0.bin',
+                 'uefi_esp': 'uefi-esp.img', 'uni_xnu_efi': 'UniXNU.efi', 'unixnu_toml': 'unixnu.toml',
+                 'disk': 'disk.sparse', 'disk_header': 'disk-header.sparse', 'version': 'VERSION',
+                 'esp': 'esp.fat', 'esp_firmware': 'esp-firmware.json',
+                 'esp_firmware_00': 'esp-firmware-00.bin', 'esp_firmware_01': 'esp-firmware-01.bin'}
+        fw_json = json.dumps(dict(schema=1, board='piano', files={e['path']: e['sha256'] for e in captured_fw},
+                                  sizes={e['path']: e['size'] for e in captured_fw}), sort_keys=True).encode()
+        version_doc = dict(version=self.identity['version'], disk_bytes=disk_bytes, root_code_sha256=root_code_sha,
+                           project_sha256=packed_sha, esp_firmware_sha256=SHA(fw_json))
+        ver = dict(version_doc)
+        if edit_version:
+            edit_version(ver)
+        data_map = {n: f'body-{r}'.encode() for r, n in roles.items()}
+        if installer_bytes is not None:
+            data_map['installer.img'] = installer_bytes
+        data_map.update({'VERSION': (json.dumps(ver, sort_keys=True) + '\n').encode(),
+                         'esp-firmware.json': fw_json, 'esp-firmware-00.bin': fw_blobs[0][1],
+                         'esp-firmware-01.bin': fw_blobs[1][1]})
+        files = {}
+        for role, name in roles.items():
+            (bundle / name).write_bytes(data_map[name])
+            files[role] = dict(name=name, bytes=len(data_map[name]), sha256=SHA(data_map[name]))
+        install = dict(format=2, layout='android-macos', **version_doc, store_bytes=store_bytes, files=files)
+        if edit:
+            edit(install)
+        (bundle / 'install.json').write_text(json.dumps(install), encoding='utf-8')
+        rel_mod['write_release_manifest'](
+            bundle, list(roles.values()), version=self.identity['version'], revision=self.identity['commit'][:12],
+            board='piano', built_utc='2026-01-01T00:00:00Z', write_version=False,
+            build_params=dict(layout='android-macos', disk_sectors=disk_sectors, disk_bytes=disk_bytes,
+                              store_bytes=store_bytes, android_gib=android_gib))
+        if tamper:
+            (bundle / tamper).write_bytes(b'tampered')
+        return files
 
     def test_verify_installer_identity_pins_and_xz(self):
         import lzma
@@ -867,17 +927,23 @@ class Arm64BundleTests(Temporary):
                 if member not in table:
                     raise ValueError(f'missing initramfs member: {member}')
                 return table[member]
-            with patch.object(runpy, 'run_path', return_value=self_img), patch.dict(self.g, _cpio_extract=extract):
+            with patch.dict(self.g, _load=lambda rel: {'boot/installer/installer-self-image': self_img}[rel],
+                            _cpio_extract=extract):
                 return image, self.ab['_verify_installer'](self.identity, P, pin or manifest_sha, stage, sums)
 
         image, (inst_copy, inst_sha, scanner_path, scanner_sha) = invoke()
+        self.assertEqual(set(json.loads((self.inp / 'installer-manifest.json').read_bytes())),
+                         {'format', 'board', 'version', 'files'})
         self.assertEqual((inst_sha, inst_copy.read_bytes()), (SHA(image), image))
         self.assertEqual((scanner_sha, scanner_path.read_bytes()), (SHA(scanner), scanner))
         self.assertEqual(stat.S_IMODE(scanner_path.stat().st_mode), 0o755)
+        image_c, (inst_c, inst_sha_c, _, _) = invoke(overrides={'commit': self.identity['commit']})
+        self.assertEqual((inst_sha_c, inst_c.read_bytes()), (SHA(image_c), image_c))
         with self.assertRaisesRegex(ValueError, 'manifest SHA-256 mismatch'):
             invoke(pin='f' * 64)
         for overrides, drop in (({'commit': 'b' * 40}, ()), ({'commit': self.identity['commit'][:12]}, ()),
-                                ({'revision': self.identity['commit'][:12]}, ('commit',)),
+                                ({'commit': None}, ()), ({'commit': ''}, ()),
+                                ({'revision': self.identity['commit'][:12]}, ()),
                                 ({'version': '9.9.9'}, ()), ({'board': 'other'}, ())):
             with self.subTest(overrides=overrides, drop=drop), self.assertRaises(ValueError):
                 invoke(overrides=overrides, drop=drop)
@@ -886,12 +952,16 @@ class Arm64BundleTests(Temporary):
         with self.assertRaisesRegex(ValueError, 'xz'):
             invoke(initramfs=valid_xz + b'trailing')
         wrong_id = P['_json'](dict(self.identity, commit='b' * 40))
-        for bad in ({k: v for k, v in base.items() if k != 'opt/installer/release-identity.json'},
-                    {**base, 'opt/installer/release-identity.json': wrong_id},
-                    {k: v for k, v in base.items() if k != 'opt/installer/prebuilt.sha256'},
-                    {**base, 'opt/installer/prebuilt.sha256': b'f' * 64 + b'  prebuilt-manifest.json\n'},
-                    {k: v for k, v in base.items() if k != 'opt/installer/bin/macho-inventory'}):
-            with self.subTest(keys=sorted(bad)), self.assertRaises(ValueError):
+        same_prefix_id = P['_json'](dict(self.identity, commit=self.identity['commit'][:12] + 'b' * 28))
+        no_commit_id = P['_json']({k: v for k, v in self.identity.items() if k != 'commit'})
+        for case, bad in (('missing-id', {k: v for k, v in base.items() if k != 'opt/installer/release-identity.json'}),
+                          ('wrong-id', {**base, 'opt/installer/release-identity.json': wrong_id}),
+                          ('same-prefix-id', {**base, 'opt/installer/release-identity.json': same_prefix_id}),
+                          ('no-commit-id', {**base, 'opt/installer/release-identity.json': no_commit_id}),
+                          ('missing-sums', {k: v for k, v in base.items() if k != 'opt/installer/prebuilt.sha256'}),
+                          ('wrong-sums', {**base, 'opt/installer/prebuilt.sha256': b'f' * 64 + b'  prebuilt-manifest.json\n'}),
+                          ('missing-scanner', {k: v for k, v in base.items() if k != 'opt/installer/bin/macho-inventory'})):
+            with self.subTest(case=case), self.assertRaises(ValueError):
                 invoke(members=bad)
 
     def test_crosscheck_bundle_roles_firmware_and_digests(self):
@@ -902,42 +972,15 @@ class Arm64BundleTests(Temporary):
         fw_cache = dict(parse_inventory=fw_mod['parse_inventory'], pins=lambda: captured_fw)
         packed_sha, root_code_sha = SHA(b'proj'), SHA(b'root-code')
         disk_bytes, store_bytes, disk_sectors, android_gib = 64 << 20, 32 << 20, 100000, 16
-        roles = {'payload': 'BOOT.BIN', 'installer': 'installer.img', 'stage0': 'stage0.bin',
-                 'uefi_esp': 'uefi-esp.img', 'uni_xnu_efi': 'UniXNU.efi', 'unixnu_toml': 'unixnu.toml',
-                 'disk': 'disk.sparse', 'disk_header': 'disk-header.sparse', 'version': 'VERSION',
-                 'esp': 'esp.fat', 'esp_firmware': 'esp-firmware.json',
-                 'esp_firmware_00': 'esp-firmware-00.bin', 'esp_firmware_01': 'esp-firmware-01.bin'}
-        fw_json = json.dumps(dict(schema=1, board='piano', files={e['path']: e['sha256'] for e in captured_fw},
-                                  sizes={e['path']: e['size'] for e in captured_fw}), sort_keys=True).encode()
-        version_doc = dict(version=self.identity['version'], disk_bytes=disk_bytes, root_code_sha256=root_code_sha,
-                           project_sha256=packed_sha, esp_firmware_sha256=SHA(fw_json))
 
         def check(tag, *, edit=None, edit_version=None, tamper=None, fw_arg=None):
             bundle = self.root / f'bundle-{tag}'
             bundle.mkdir()
-            ver = dict(version_doc)
-            if edit_version:
-                edit_version(ver)
-            data_map = {n: f'body-{r}'.encode() for r, n in roles.items()}
-            data_map.update({'VERSION': (json.dumps(ver, sort_keys=True) + '\n').encode(),
-                             'esp-firmware.json': fw_json, 'esp-firmware-00.bin': fw_blobs[0][1],
-                             'esp-firmware-01.bin': fw_blobs[1][1]})
-            files = {}
-            for role, name in roles.items():
-                (bundle / name).write_bytes(data_map[name])
-                files[role] = dict(name=name, bytes=len(data_map[name]), sha256=SHA(data_map[name]))
-            install = dict(format=2, layout='android-macos', **version_doc, store_bytes=store_bytes, files=files)
-            if edit:
-                edit(install)
-            (bundle / 'install.json').write_text(json.dumps(install), encoding='utf-8')
-            rel_mod['write_release_manifest'](
-                bundle, list(roles.values()), version=self.identity['version'], revision=self.identity['commit'][:12],
-                board='piano', built_utc='2026-01-01T00:00:00Z', write_version=False,
-                build_params=dict(layout='android-macos', disk_sectors=disk_sectors, disk_bytes=disk_bytes,
-                                  store_bytes=store_bytes, android_gib=android_gib))
-            if tamper:
-                (bundle / tamper).write_bytes(b'tampered')
-            with patch.object(runpy, 'run_path', return_value=rel_mod):
+            files = self._write_bundle(
+                bundle, rel_mod, captured_fw, fw_blobs, disk_bytes=disk_bytes, store_bytes=store_bytes,
+                disk_sectors=disk_sectors, android_gib=android_gib, packed_sha=packed_sha,
+                root_code_sha=root_code_sha, edit=edit, edit_version=edit_version, tamper=tamper)
+            with patch.dict(self.g, _load=lambda rel: {'tools/build-support/release_manifest.py': rel_mod}[rel]):
                 self.ab['_crosscheck_bundle'](
                     bundle, self.identity, disk_bytes, store_bytes, disk_sectors, android_gib, packed_sha,
                     files['installer']['sha256'], captured_fw if fw_arg is None else fw_arg, fw_cache)
@@ -968,6 +1011,127 @@ class Arm64BundleTests(Temporary):
                 ValueError, 'VERSION mismatch in ' if tag == 'ver-bad-version' else r'install\.json/VERSION mismatch'
             ):
                 check(tag, edit_version=ver_edit)
+
+    def test_assemble_publishes_with_real_installer_exports_and_gnu_cpio(self):
+        import platform, shutil
+        from types import SimpleNamespace
+        if sys.platform != 'linux':
+            self.skipTest('requires Linux GNU cpio')
+        try:
+            if 'GNU cpio' not in subprocess.check_output(['cpio', '--version'], text=True, stderr=subprocess.STDOUT):
+                self.skipTest('requires Linux GNU cpio')
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest('requires Linux GNU cpio')
+
+        rel_mod = runpy.run_path(str(SUPPORT / 'release_manifest.py'))
+        fw_mod = runpy.run_path(str(SUPPORT / 'firmware_cache.py'))
+        self_img = runpy.run_path(str(ROOT / 'boot/installer/installer-self-image'))
+        proj_id = runpy.run_path(str(ROOT / 'tools/project_identity.py'))
+        fw_blobs = [('fw0.bin', b'fw00'), ('fw1.bin', b'fw11')]
+        captured_fw = [dict(path=p, size=len(b), sha256=SHA(b)) for p, b in fw_blobs]
+        sums = ('0' * 64 + '  prebuilt-manifest.json\n').encode()
+        scanner = b'\x7fELFsynthetic-scanner'
+        dc = b'desktop-collection-fixture'
+        (self.proj / 'VERSION').write_text(self.identity['version'] + '\n', encoding='utf-8')
+        (self.proj / 'pins').mkdir()
+        (self.proj / 'pins/apple.lock.toml').write_text('member = []\n', encoding='utf-8')
+        (self.inp / 'dist').mkdir()
+        (self.inp / 'dist' / SUM).write_bytes(sums)
+        (self.inp / 'desktop_collection.bin').write_bytes(dc)
+
+        def hydrate(dist, p_in, build_out, helpers, *a, **k):
+            (build_out / 'builder').mkdir(parents=True, exist_ok=True)
+            (build_out / 'UniXNU.efi').write_bytes(b'unixnu')
+            (build_out / 'stage0.bin').write_bytes(b'stage0')
+
+        def project_image(vol_tools, profile, project_dir):
+            packed = project_dir / 'project.img'
+            packed.write_bytes(b'proj')
+            return packed
+
+        def boot_files(build, build_out, work_disk, inv_path, seed, trust, packed, disk_layout, boot_dir):
+            boot_dir.mkdir(parents=True, exist_ok=True)
+            payload, uefi = boot_dir / 'BOOT.BIN', boot_dir / 'uefi-esp.img'
+            payload.write_bytes(b'boot')
+            uefi.write_bytes(b'uefi')
+            return payload, uefi
+
+        def scan(work_disk, seed, inv_dir, scanner_path, **kw):
+            (inv_dir / 'root-inventory.json').write_text('{}', encoding='utf-8')
+            return {'records': []}
+
+        def prep_disk(sd, bv, tg, vol_tools, expected_bytes, disk_sha, scan_dir):
+            disk = scan_dir / 'disk.img'
+            disk.write_bytes(b'disk')
+            return disk, {}
+
+        apfs_vm = SimpleNamespace(Arm64VolumeTools=lambda *a: object(), Arm64InventoryTools=lambda *a: object())
+        trust_gate = SimpleNamespace(scan=scan, make_trust=lambda *a: b'tc', gate=lambda *a, **k: True)
+        system_disk = SimpleNamespace(empty_seed=lambda p, *a: p.write_bytes(b'seed'))
+        build_volumes = SimpleNamespace()
+        fw_cache = {**fw_mod, 'pins': lambda: captured_fw, 'bundle_inventory': lambda *a, **k: captured_fw,
+                    'stage_esp': lambda *a, **k: None, 'resolve': lambda *a, **k: captured_fw}
+        mods = {
+            'tools/build': {'PIN': {'desktop_collection': {'build': '26C62', 'sha256': SHA(dc)}},
+                            '_prebuilt_helpers': lambda: {}},
+            'tools/build-support/tablet.py': {'desktop_dir': lambda b: b / 'desktop',
+                                              'project_image': project_image, 'boot_files': boot_files},
+            'tools/build-support/prebuilt.py': {**P, '_identity': lambda _: self.identity, 'hydrate': hydrate},
+            'tools/build-support/desktop.py': {'desktop_recipe': lambda *a, **k: {}},
+            'tools/build-support/firmware_cache.py': fw_cache,
+            'tools/installer/layout.py': {'disk_capacity_mib': lambda *a, **k: 64, 'macos_bytes': lambda *a, **k: 32 << 20},
+            'image/apple_trust.py': {'apple_bundle': lambda *a: b'apple'},
+            'tools/project_identity.py': proj_id,
+            'boot/installer/installer-self-image': self_img,
+            'tools/build-support/release_manifest.py': rel_mod,
+        }
+        orig_run = subprocess.run
+
+        def dispatch_run(cmd, *a, **kw):
+            if cmd and cmd[0] == 'cpio':
+                return orig_run(cmd, *a, **kw)
+            name = Path(cmd[1]).name if len(cmd) > 1 else ''
+            if name == 'collection.py':
+                return subprocess.CompletedProcess(cmd, 0)
+            if name == 'installer-pack':
+                out_dir = Path(cmd[cmd.index('--output') + 1])
+                inst_arg = Path(cmd[cmd.index('--installer-image') + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                self._write_bundle(out_dir, rel_mod, captured_fw, fw_blobs, installer_bytes=inst_arg.read_bytes())
+                return subprocess.CompletedProcess(cmd, 0)
+            raise AssertionError(f'unexpected subprocess command: {cmd}')
+
+        def run_assemble(members):
+            image, manifest_sha = self._write_installer_inputs(self._newc_xz(members))
+            with patch.object(sys, 'platform', 'linux'), patch.object(platform, 'machine', return_value='aarch64'), \
+                    patch.dict(os.environ, {'PATH': os.environ.get('PATH', '')}, clear=True), \
+                    patch.object(subprocess, 'check_output', return_value=''), \
+                    patch.object(subprocess, 'run', side_effect=dispatch_run), \
+                    patch.dict(self.g, _load=lambda rel: mods[rel],
+                               _load_port_modules=lambda: (apfs_vm, trust_gate, system_disk, build_volumes),
+                               _prepare_disk=prep_disk):
+                return image, self.ab['assemble'](sums_sha256=SHA(sums), manifest_sha256=manifest_sha,
+                                                   disk_sha256='2' * 64, disk_sectors=100000, android_gib=16)
+
+        base = {'opt/installer/release-identity.json': P['_json'](self.identity),
+                'opt/installer/prebuilt.sha256': sums, 'opt/installer/bin/macho-inventory': scanner}
+        image, published = run_assemble(base)
+        self.assertEqual(published, self.work / 'bundle')
+        self.assertEqual((published / 'installer.img').read_bytes(), image)
+        self.assertEqual(set(json.loads((self.inp / 'installer-manifest.json').read_bytes())),
+                         {'format', 'board', 'version', 'files'})
+        self.assertEqual({p.name for p in self.work.iterdir()}, {'bundle'})
+        shutil.rmtree(published)
+
+        bad_id = P['_json'](dict(self.identity, commit=self.identity['commit'][:12] + 'b' * 28))
+        for case, bad, pat in (
+            ('bad-inner-identity', {**base, 'opt/installer/release-identity.json': bad_id}, 'installer identity mismatch'),
+            ('missing-sums', {k: v for k, v in base.items() if k != 'opt/installer/prebuilt.sha256'}, 'missing initramfs member'),
+        ):
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, pat):
+                run_assemble(bad)
+            self.assertFalse((self.work / 'bundle').exists())
+            self.assertEqual(list(self.work.iterdir()), [])
 
     def test_assemble_cleans_up_without_publishing_on_early_failure(self):
         import platform
