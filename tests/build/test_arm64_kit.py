@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Portable unit and boundary tests for tools/prepare-arm64-kit."""
-import contextlib, copy, hashlib, io, os, platform, runpy, shutil
-import socket, stat, struct, subprocess, sys, tempfile, tomllib, unittest, urllib.request
+import contextlib, copy, email.message, hashlib, io, os, platform, runpy, shutil
+import socket, stat, struct, subprocess, sys, tempfile, tomllib, unittest, urllib.request, urllib.response
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,6 +36,15 @@ def _arm64_image():
 
 def _zboot(payload, *, magic=b'MZ\x00\x00zimg', comp=b'zstd', offset=28, size=None):
     return magic + struct.pack('<II', offset, len(payload) if size is None else size) + bytes(8) + comp + payload
+
+
+def _http_response(url, body=b'', *, code=200, msg='OK', headers=None):
+    hdrs = email.message.Message()
+    for key, value in (headers or {}).items():
+        hdrs[key] = value
+    resp = urllib.response.addinfourl(io.BytesIO(body), hdrs, url, code=code)
+    resp.msg = msg
+    return resp
 
 
 class Arm64KitTests(unittest.TestCase):
@@ -117,10 +126,12 @@ class Arm64KitTests(unittest.TestCase):
             return real_mkdtemp(*args, **kwargs)
 
         for target, attr in (
-            (urllib.request, 'urlopen'), (socket, 'create_connection'),
+            (urllib.request, 'urlopen'), (urllib.request.HTTPSHandler, 'https_open'),
+            (urllib.request.HTTPHandler, 'http_open'), (socket, 'create_connection'),
             (subprocess, 'run'), (subprocess, 'check_output'), (subprocess, 'Popen'),
         ):
             self.enterContext(patch.object(target, attr, side_effect=AssertionError(f'unexpected real {attr}')))
+        self.enterContext(patch.object(urllib.request, 'getproxies', return_value={}))
         self.enterContext(patch.object(tempfile, 'mkdtemp', side_effect=safe_mkdtemp))
 
         if not REAL_LINUX:
@@ -151,12 +162,14 @@ class Arm64KitTests(unittest.TestCase):
             yield
 
     @contextlib.contextmanager
-    def _patched_run(self, *, allow_git=False, urlopen=None, host=None, **runner_kw):
+    def _patched_run(self, *, allow_git=False, http_handler=None, host=None, **runner_kw):
         fake_run, fake_co, calls, bwrap_calls = self._make_runner(allow_git=allow_git, **runner_kw)
         with contextlib.ExitStack() as stack:
             stack.enter_context(self._host_env(**(host or {})))
-            if urlopen is not None:
-                stack.enter_context(patch.object(urllib.request, 'urlopen', side_effect=urlopen))
+            if http_handler is not None:
+                stack.enter_context(patch.object(urllib.request.HTTPSHandler, 'https_open', side_effect=http_handler))
+                stack.enter_context(patch.object(urllib.request.HTTPHandler, 'http_open', side_effect=http_handler))
+                stack.enter_context(patch.object(urllib.request, 'urlopen', side_effect=urllib.request.build_opener().open))
             stack.enter_context(patch.object(subprocess, 'run', side_effect=fake_run))
             stack.enter_context(patch.object(subprocess, 'check_output', side_effect=fake_co))
             yield calls, bwrap_calls
@@ -289,6 +302,8 @@ class Arm64KitTests(unittest.TestCase):
 
         for mutate in (
             lambda d: d['guest_deb_urls'].__setitem__('image_deb', 'https://evil.invalid/' + d['guest']['image_deb']),
+            lambda d: d['guest_deb_urls'].__setitem__('image_deb', 'http://archive.ubuntu.com/ubuntu/' + d['guest']['image_deb']),
+            lambda d: d['guest_deb_urls'].__setitem__('image_deb', 'https://archive.ubuntu.com/other/' + d['guest']['image_deb']),
             lambda d: d['guest_deb_urls'].__setitem__('headers_deb', KIT['DEB_ORIGIN'] + 'wrong.deb'),
             lambda d: d['debs'].pop('tar'),
         ):
@@ -304,12 +319,12 @@ class Arm64KitTests(unittest.TestCase):
             'LD_PRELOAD': '/evil.so', 'CFLAGS': '-DPOISON',
         }
         fetched = []
-        def fake_urlopen(url, **_kw):
-            fetched.append(url)
-            return io.BytesIO(self.deb_by_url[url])
+        def fake_transport(req):
+            fetched.append(req.full_url)
+            return _http_response(req.full_url, self.deb_by_url[req.full_url])
 
         for mode, out, off_arg, run_kw in (
-            ('online', self.root / 'kit-online', None, dict(allow_git=True, urlopen=fake_urlopen)),
+            ('online', self.root / 'kit-online', None, dict(allow_git=True, http_handler=fake_transport)),
             ('offline', self.root / 'kit-offline', str(self.offline), dict(allow_git=False)),
         ):
             with self._patched_run(host={'extra_env': poison}, **run_kw) as (calls, bwrap_calls):
@@ -325,24 +340,92 @@ class Arm64KitTests(unittest.TestCase):
     def test_bad_online_digest_rejected_before_any_tool(self):
         bad_url = next(iter(self.deb_by_url))
         bad_fn = bad_url.rsplit('/', 1)[-1]
-        def fail_net(url, **_kw):
-            if url == bad_url:
+        def fail_net(req):
+            if req.full_url == bad_url:
                 raise OSError('network unreachable')
-            return io.BytesIO(self.deb_by_url[url])
-        corrupt = lambda url, **_kw: io.BytesIO(b'corrupted-online-deb' if url == bad_url else self.deb_by_url[url])
-        for label, opener, cause in (
+            return _http_response(req.full_url, self.deb_by_url[req.full_url])
+        corrupt = lambda req: _http_response(
+            req.full_url, b'corrupted-online-deb' if req.full_url == bad_url else self.deb_by_url[req.full_url],
+        )
+        for label, handler, cause in (
             ('corrupt', corrupt, f'Wrong {bad_fn} digest.'),
             ('network-error', fail_net, 'network unreachable'),
         ):
             with self.subTest(case=label):
                 out = self.root / f'kit-bad-online-{label}'
-                with self._patched_run(allow_git=True, urlopen=opener) as (calls, _), self.assertRaises(RuntimeError) as ctx:
+                with self._patched_run(allow_git=True, http_handler=handler) as (calls, _), self.assertRaises(RuntimeError) as ctx:
                     KIT['prepare_kit'](str(out), repo=self.repo)
                 msg = str(ctx.exception)
                 for expected in (bad_fn, cause, '--offline'):
                     self.assertIn(expected, msg)
                 for forbidden in ('no-cache', 'Supply the pinned input at', str(self.tmp)):
                     self.assertNotIn(forbidden, msg)
+                self.assertEqual((calls, os.path.lexists(out), list(self.tmp.iterdir())), ([], False, []))
+
+    def test_online_redirect_policy(self):
+        u0 = next(iter(self.deb_by_url))
+        u0_fn = u0.rsplit('/', 1)[-1]
+        rel_resolved = u0.rsplit('/', 1)[0] + '/rel-hop.deb'
+        abs_hop = KIT['DEB_ORIGIN'] + 'pool/redirect-hop.deb'
+
+        # Allowed same-origin HTTPS chain: relative redirect -> absolute /ubuntu/ redirect -> 200.
+        seen = []
+        def allowed_transport(req):
+            url = req.full_url
+            seen.append(url)
+            if url == u0:
+                return _http_response(url, code=302, msg='Found', headers={'Location': 'rel-hop.deb'})
+            if url == rel_resolved:
+                return _http_response(url, code=301, msg='Moved Permanently', headers={'Location': abs_hop})
+            if url == abs_hop:
+                return _http_response(url, self.deb_by_url[u0])
+            return _http_response(url, self.deb_by_url[url])
+
+        ok_out = self.root / 'kit-redirect-ok'
+        with self._patched_run(allow_git=True, http_handler=allowed_transport) as (calls, bwrap_calls):
+            self.assertEqual(KIT['prepare_kit'](str(ok_out), repo=self.repo), ok_out)
+        self.assertEqual(seen[:3], [u0, rel_resolved, abs_hop])
+        self.assertEqual(len(seen), 13)
+        self._assert_bwrap_module_build(calls, bwrap_calls)
+        self._assert_kit_dir(ok_out)
+
+        # Disallowed redirects must fail before contacting the blocked target (including after allowed hops
+        # or when a disallowed hop would bounce back to DEB_ORIGIN).
+        http_u = 'http://archive.ubuntu.com/ubuntu/pool/http.deb'
+        evil_u = 'https://evil.invalid/ubuntu/pool/evil.deb'
+        other_u = 'https://archive.ubuntu.com/other/outside.deb'
+        cases = (
+            ('http-downgrade', {u0: http_u}, [u0], http_u),
+            ('foreign-host', {u0: evil_u}, [u0], evil_u),
+            ('outside-path', {u0: other_u}, [u0], other_u),
+            ('relative-escape', {u0: '../../../../../other/outside.deb'}, [u0], other_u),
+            ('chain-http', {u0: abs_hop, abs_hop: http_u}, [u0, abs_hop], http_u),
+            ('chain-foreign', {u0: abs_hop, abs_hop: evil_u}, [u0, abs_hop], evil_u),
+            ('bounce-back', {u0: evil_u, evil_u: abs_hop}, [u0], evil_u),
+        )
+        for label, redirects, expected_urls, blocked_url in cases:
+            with self.subTest(redirect=label):
+                requested, responses, out = [], [], self.root / f'kit-redir-{label}'
+                def reject_transport(req, _r=redirects, _log=requested, _resps=responses):
+                    url = req.full_url
+                    _log.append(url)
+                    if url in _r:
+                        resp = _http_response(url, code=302, msg='Found', headers={'Location': _r[url]})
+                    else:
+                        resp = _http_response(url, self.deb_by_url.get(url, self.deb_by_url[u0]))
+                    _resps.append(resp)
+                    return resp
+                with self._patched_run(allow_git=True, http_handler=reject_transport) as (calls, _):
+                    try:
+                        KIT['prepare_kit'](str(out), repo=self.repo)
+                    except RuntimeError as exc:
+                        msg = str(exc)
+                    else:
+                        self.fail(f'redirect {label} was not rejected; requested={requested}')
+                self.assertEqual(requested, expected_urls)
+                self.assertTrue(responses and all(r.closed for r in responses))
+                for expected in (u0_fn, blocked_url, '--offline'):
+                    self.assertIn(expected, msg)
                 self.assertEqual((calls, os.path.lexists(out), list(self.tmp.iterdir())), ([], False, []))
 
     def test_offline_missing_and_corrupt_inputs_rejected(self):
