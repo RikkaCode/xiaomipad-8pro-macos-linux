@@ -35,6 +35,7 @@ constexpr IOReturn kIOReturnTimeout = 5;
 constexpr IOReturn kIOReturnBusy = 6;
 constexpr IOReturn kIOReturnError = 7;
 constexpr IOReturn kIOReturnUnsupported = 8;
+constexpr IOReturn kIOReturnLockedRead = 9;
 constexpr unsigned kMicrosecondScale = 1;
 constexpr int THREAD_UNINT = 0;
 
@@ -125,7 +126,7 @@ uint64_t hostDmaAddress (const void *va)
   return (addr & 4095) ? 0 : (0x890000000ULL + (addr & 0xffffffU));
 }
 bool hostAsyncSubmit (const UfsSlot &slot, uint64_t, UfsAsyncCallback cb, void *ctx);
-bool hostAsyncSubmitDirect (const UfsSlot &, uint64_t) { return true; }
+bool hostAsyncSubmitDirect (const UfsSlot &, uint64_t, bool = false) { return true; }
 void hostAsyncWaitDirect (unsigned, int *status, uint32_t *ocs, bool *live)
 {
   *status = kUfsAsyncOk; *ocs = 0; *live = false;

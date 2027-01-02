@@ -37,8 +37,12 @@
 //   piano-keyboard-halfbit=US   I2C half-bit time (default 2 us; 1..50)        piano-keyboard-poll=MS  edge polling (default 4)
 //   piano-keyboard-rails=0      no RPMh votes (the rails as the boot stages left them)
 //   piano-keyboard-touchpad=V   the touchpad command's value on attach (default 1; 2: not sent)
-//   piano-keyboard-auth=1       answer the cover's authentication as Linux does with its helper open (init, offline s3t1; the
-//                               final token needs the helper's secret: not sent). Default 0, as piano's Ubuntu runs
+//   piano-keyboard-auth=1       drive the cover's handshake state machine (init, offline s3t1; defaults to 1 when
+//                               /chosen/piano-cover-auth is absent or 1, 0 when DT sets 0 or boot-arg sets 0).
+//                               Never enables the offline QTEE backend by itself.
+//   piano-keyboard-auth-backend=1  explicit opt-in for the offline QTEE/RPMB auth backend (default 0; requires
+//                               piano-keyboard-auth=1, native-ufs-rpmb-ro=1, verified build-time signed TA,
+//                               and piano-fp absent/0 with no active PianoFingerprint service)
 //   piano-keyboard-raw=0        level 1 without the raw dump of every frame that is not an accelerometer sample
 //   piano-keyboard-mouse=0      ignore the MCU's own mouse reports (ID 2; used only while no touchpad report has been seen)
 // The touchpad (Wn8030Piano.h Pointer, HidDescriptors.h makeTouchpadDescriptor):
@@ -123,6 +127,7 @@
 #include "HallSim.h"                                 // machdep.piano_keyboard_hall_sim (piano-keyboard-hall-sim=1)
 #include "CoverPower.h"                              // the closed-cover gate, gpio95's sleep latch, the MCU following the display
 #include "CoverAuth.h"                               // WN8030 offline auth session, cancellation and stale-result isolation
+#include "CoverAuthQtee.h"                           // opt-in offline QTEE/RPMB auth backend (default OFF)
 #include "PianoIrq.h"                                // the TLMM summary interrupt (bridged to Sm8750Irq.h)
 #include <PianoRscIrq.h>                             // apps RSC wait compatibility shim
 #include <PianoBacklightClient.h>                    // the panel's brightness keys (bridged to PianoBacklightClient.h)
@@ -152,7 +157,7 @@ extern const uint64_t piano_keyboard_firmware_size;
 namespace {
 
 struct Args {
-  uint32_t level, stop, trace, halfUs, pollMs, rails, touchpad, backlight, tap, invert, divide, mouse, auth, raw, fnrow, hall, lid;
+  uint32_t level, stop, trace, halfUs, pollMs, rails, touchpad, backlight, tap, invert, divide, mouse, auth, authBackend, raw, fnrow, hall, lid;
   uint32_t hallPull, hallActiveLow, hallTrace, hallSim;
   uint32_t dpi, scrollRes, scroll, scrollInvert, gestures, mt, typing, backlightIdle, idlePoll, slowPoll, irq;
   uint32_t blank, lidDrop, resting, tapMs, tapTravel, tapVeto;
@@ -172,7 +177,9 @@ uint32_t clampArg(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v
 // or just before it (PianoTouchClient.h): the screen's touch showing through on the pad, not a tap of its own.
 bool screenVeto(void *, uint32_t tapMs) { return pianotouch::screenTouchedDuring(tapMs); }
 
-// The unit pack carries the cover's compatibility policy in /chosen.
+// The unit pack may carry the cover's compatibility policy in /chosen/piano-cover-auth.
+// When /chosen or the property is absent, legacy handshake observation defaults to 1;
+// the offline auth backend is NEVER enabled by this fallback (requires piano-keyboard-auth-backend=1).
 uint32_t coverAuthFromDeviceTree()
 {
   IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -198,6 +205,7 @@ void readArgs()
   gArgs.divide = clampArg(bootArg("piano-keyboard-divide", 1), 1, 16);
   gArgs.mouse = bootArg("piano-keyboard-mouse", 1);
   gArgs.auth = bootArg("piano-keyboard-auth", coverAuthFromDeviceTree()) == 1;
+  gArgs.authBackend = bootArg("piano-keyboard-auth-backend", 0) == 1;
   gArgs.raw = bootArg("piano-keyboard-raw", 1);
   gArgs.fnrow = bootArg("piano-keyboard-fnrow", 0);
   gArgs.hall = bootArg("piano-keyboard-hall", 1);
@@ -729,6 +737,7 @@ class PianoKeyboard : public IOService {
   InputGate fGate;
   CoverPower fCover;
   cover::CoverAuth fAuthSession;
+  cover::auth::QteeBackend fAuthBackend;
   IOService *fPolicy = nullptr, *fDisplay = nullptr;   // retained until worker exit
   IONotifier *fDisplayInterest = nullptr;
   pianopower::DarkPoller fDetachedDark;
@@ -867,10 +876,11 @@ bool PianoKeyboard::start(IOService *provider)
        gArgs.mt, kMtCoverLocationId, kMtCoverSurfaceWidth, kMtCoverSurfaceHeight);
   fGate.configure(gArgs.lidDrop != 0);
   fAuthSession.configure(gArgs.auth != 0);
-  // PR 1 attaches no async backend thread, so no wake callback is wired here.
-  // Future PR 3 backend workers must call kickServe() only when publishCompletion() returns true
-  // and must stop/join BEFORE fAuthSession.stop(), releaseResources(), and keyboard->release().
   setProperty("piano-cover-auth-effective", gArgs.auth, 32);
+  // Pre-check uses boot-args & compile-time TA flag only (ZERO IORegistry queries when OFF),
+  // preserving exact upstream registerService() ordering on default-OFF boots.
+  const bool backendPrecheck = cover::auth::QteeBackend::precheckEnabled(gArgs.authBackend, gArgs.auth != 0);
+  setProperty("piano-keyboard-auth-backend", uint64_t(backendPrecheck ? 1u : 0u), 32);
   fCover.configure(gArgs.blank != 0, bootArg("piano-keyboard-irq-quiet", 0));
   note("power: piano-keyboard-blank=%u (%s), piano-keyboard-lid-drop=%u (%s); lid %u (%s)", gArgs.blank,
        gArgs.blank ? "the MCU's power follows the display: 0x25 = 0 and the sleep line while it is off" : "the MCU always runs",
@@ -878,9 +888,17 @@ bool PianoKeyboard::start(IOService *provider)
        gArgs.lid, gArgs.lid ? "this driver tells IOPMrootDomain the clamshell" : "the clamshell is PianoPolicy's (piano-policy-lid=1)");
   if (gArgs.hallSim) registerHallSim();
   fSleepLock = IOLockAlloc();
+  const bool backendStarted =
+      fSleepLock && backendPrecheck &&
+      fAuthBackend.start(
+          this, &fAuthSession, gArgs.authBackend, gArgs.auth != 0,
+          [](void *ctx) { static_cast<PianoKeyboard *>(ctx)->kickServe(); }, this);
+  setProperty("piano-keyboard-auth-backend-effective", uint64_t(backendStarted ? 1u : 0u), 32);
+  if (!backendStarted) setProperty("piano-keyboard-auth-backend", 0ull, 32);
   thread_t thread = nullptr;
   retain();
   if (!fSleepLock || kernel_thread_start(threadMain, this, &thread) != KERN_SUCCESS) {
+    if (backendStarted) fAuthBackend.stopAndDrain(&fAuthSession, cover::auth::kStopDrainBudgetMs);
     release();
     stage(-1, "kernel_thread_start");
     return true;   // stays attached and does nothing more
@@ -895,6 +913,7 @@ bool PianoKeyboard::start(IOService *provider)
 void PianoKeyboard::stop(IOService *provider)
 {
   __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+  fAuthBackend.cancelFromStop();
   if (fSleepLock) {
     IOLockLock(fSleepLock);
     IOLockWakeup(fSleepLock, &fSleepWanted, false);
@@ -906,6 +925,7 @@ void PianoKeyboard::stop(IOService *provider)
 
 void PianoKeyboard::free()
 {
+  fAuthBackend.destroyLock();
   if (fSleepLock) IOLockFree(fSleepLock);
   IOService::free();
 }
@@ -914,6 +934,9 @@ void PianoKeyboard::threadMain(void *self, wait_result_t)
 {
   auto *keyboard = static_cast<PianoKeyboard *>(self);
   keyboard->run();
+  // Block new auth work, cancel and drain worker, and unbind NativeUfs ownership BEFORE
+  // fAuthSession.stop(), releaseResources(), and keyboard->release().
+  keyboard->fAuthBackend.stopAndDrain(&keyboard->fAuthSession, cover::auth::kStopDrainBudgetMs);
   keyboard->fAuthSession.stop();
   __atomic_store_n(&keyboard->fServing, false, __ATOMIC_RELEASE);
   __atomic_store_n(&keyboard->fIrqLive, false, __ATOMIC_RELEASE);
@@ -2125,6 +2148,7 @@ void PianoKeyboard::serve()
       for (unsigned i = 0; i < n; ++i) send(Kind::touchpad, out[i], kPointerBytes);
     }
     if (gArgs.auth && (fAuthSession.deadlineMs() || fAuthSession.hasPendingCompletion())) pollAuth();
+    if (fAuthBackend.active()) fAuthBackend.publishDiag(this, fAuthSession.deliveredCompletions());
     if (fAttached && fCover.running() && now >= fKeepaliveMs) {
       sendCommand(kCmdKeyboardPower, 1, "keyboard power (every 12 s)");
       fKeepaliveMs = now + 12000;
@@ -2245,7 +2269,7 @@ void PianoKeyboard::applyCover(CoverPower::Step step, const char *why)
 // before powering off (slwyts/Project-SunUEFI b70cf46).
 void PianoKeyboard::blank(const char *why)
 {
-  fAuthSession.suspend();
+  fAuthBackend.onBlank(&fAuthSession);
   if (fCover.shouldSkipPowerOff()) {
     drive(kSleep, false);
     note("blank %u (%s): keyboard already asleep (0x28 = 0), skipping 0x25 = 0; sleep line asserted", fCover.blanks(), why);
@@ -2266,6 +2290,7 @@ void PianoKeyboard::blank(const char *why)
 void PianoKeyboard::unblank(const char *why, bool retry)
 {
   fAuthSession.resume();
+  fAuthBackend.onUnblank();
   drive(kSleep, true);
   const unsigned waited = ReadyWait::run([] { return level(kIrq); }, [](unsigned ms) { IOSleep(ms); });
   unsigned drained = 0;
@@ -2307,7 +2332,7 @@ void PianoKeyboard::unblank(const char *why, bool retry)
 void PianoKeyboard::sleepPark()
 {
   const uint32_t n = ++fSleeps;
-  fAuthSession.suspend();
+  fAuthBackend.suspendAndDrain(&fAuthSession, cover::auth::kSleepDrainBudgetMs);
   pollHall(nowMs());
   applyCover(fCover.sleep(true, nowMs()), "system sleep");
   if (fIrqLive && fPin.live()) fPin.mask();   // gpio97's enable off (never a wake source)
@@ -2362,7 +2387,10 @@ void PianoKeyboard::sleepPark()
     readDisplay(now);
   }
   applyCover(fCover.sleep(false, now), "system wake, the display on or not known");
-  if (fCover.running()) fAuthSession.resume();
+  if (fCover.running()) {
+    fAuthSession.resume();
+    fAuthBackend.resumeFromSleep();
+  }
   fIrqWasLow = !level(kIrq);
   fReadAgain = fCover.running() && !fIrqWasLow;
   // Unblank may have drained frames since the hall and display sample.
@@ -2424,10 +2452,28 @@ void PianoKeyboard::describe(uint64_t seconds)
     note("power at %llu s: input %s (%u reports dropped while closed); MCU %s (%u blanks, %u unblanks, %u early wakes, %u timed out); "
          "%u system sleeps", seconds, fGate.closed() ? "DROPPED (cover closed)" : "passed", fGate.dropped(),
          fCover.running() ? "running" : "blanked", fCover.blanks(), fCover.unblanks(), fCover.earlyWakes(), fCover.earlyTimeouts(), fSleeps);
-  if (gArgs.auth)
+  if (gArgs.auth) {
     note("auth at %llu s: gen %llu req %llu state %s provider %s delivered %u dropped %u timeouts %u refused %u",
          seconds, (unsigned long long)fAuthSession.connectionGen(), (unsigned long long)fAuthSession.requestId(),
          cover::authStateName(fAuthSession.state()), fAuthSession.hasProvider() ? "attached" : "none",
          fAuthSession.deliveredCompletions(), fAuthSession.droppedCompletions(),
          fAuthSession.timeouts(), fAuthSession.refused());
+    if (fAuthBackend.active()) {
+      fAuthBackend.publishDiag(this, fAuthSession.deliveredCompletions());
+      const cover::auth::BackendDiagSnapshot ds = fAuthBackend.snapshotDiag();
+      note("auth backend: bind=%s ready=%u fault=%u quar=%u fail=%s reject=%s ta=%#x rsp=%u att=%u inv=%u gate=%u pub=%u bus=%u rej=%u",
+           cover::auth::bindStateName(ds.bindState), ds.ready, ds.faulted, ds.quarantined,
+           cover::auth::roundStageName(ds.firstFailureStage),
+           cover::auth::deliveryRejectName(ds.lastDeliveryReject), ds.lastTaStatus, ds.lastRspLen,
+           ds.roundsAttempted, ds.roundsServiceInvoked, ds.roundsGatePassed, ds.roundsPublished,
+           ds.roundsBusSent, ds.roundsRejected);
+      note("auth backend rpmb: fail=%s last_fail=%s batch=%u/%u/%u ok=%u/%u err=%u wref=%u malf=%u ucb=%u",
+           cover::auth::rpmbFailClassName(ds.firstRpmbFailClass),
+           cover::auth::rpmbFailClassName(ds.lastRoundRpmb.firstFailClass),
+           ds.rpmbReadAttempts, ds.rpmbReadPassed, ds.rpmbReadRejected,
+           ds.lastRoundRpmb.readsSucceeded, ds.totalRpmb.readsSucceeded,
+           ds.totalRpmb.readErrors, ds.totalRpmb.writesRefused,
+           ds.totalRpmb.malformedFrames, ds.totalRpmb.unhandledCallbacks);
+    }
+  }
 }

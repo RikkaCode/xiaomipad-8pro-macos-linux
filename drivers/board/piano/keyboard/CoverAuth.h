@@ -82,6 +82,7 @@ struct AuthCapabilities {
 struct AuthJob {
   AuthRequestId id{};
   AuthStage stage = AuthStage::none;
+  uint64_t deadlineMs = 0;  // Original CoverAuth handshake absolute deadline (ms)
   uint8_t uid[16]{};
   uint8_t hostChallenge[16]{};
   uint8_t kbdToken[16]{};
@@ -483,6 +484,7 @@ class CoverAuth {
       memcpy(job.challenge, r.bytes + 22, 16);
       state_ = AuthState::waitToken;
       deadlineMs_ = nowMs + kTimeoutMs;
+      job.deadlineMs = deadlineMs_;
       providerInFlight_ = true;
       const bool ok = provider_.submit(provider_.ctx, job);
       wipeBytes(&job, sizeof job);

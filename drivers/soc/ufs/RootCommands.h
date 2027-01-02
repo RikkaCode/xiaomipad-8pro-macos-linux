@@ -104,6 +104,27 @@ static ufs_rpmb::SessionManager gRpmbSession;
 static ufs_rpmb::SlotEscrow gRpmbEscrow;
 static inline ufs_rpmb::LowerGateState hostRpmbLowerGateSnapshot (void);
 
+// Non-recovering slot readiness check for RPMB paths: never calls hostRecoverFault()
+// and never runs outside interrupt mode.
+static inline bool hostRpmbSlotClear (const UfsSlot &slot)
+{
+  if (gHost.down || hostAsyncDown () || hostAsyncRecovering () || !hostPowerClocksUp () || !hostInterruptMode ())
+    return false;
+  const bool busy = (read32 (gHost.hc, 0x58) & slot.bit) != 0u;
+  const bool fatal = (read32 (gHost.hc, 0x20) & hostFatalStatusMask ()) != 0u;
+  return !busy && !fatal;
+}
+
+static inline bool hostRpmbClearUcd (const UfsSlot &slot)
+{
+  if (!hostRpmbSlotClear (slot)) return false;
+  uint32_t *words = reinterpret_cast<uint32_t *> (slot.ucd);
+  for (unsigned index = 0; index < (kPrdtOffset + 16) / 4; index++) {
+    words[index] = 0;
+  }
+  return true;
+}
+
 static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
                                      uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0)
 {
@@ -112,11 +133,15 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
   // and Well-Known LU 0xC4 SCSI commands. Normal Query (0x03/0x05/0x06) and normal LUN 0..5
   // write/UNMAP protection below are 100% untouched.
   const ufs_rpmb::TransferRoute route = ufs_rpmb::classifyTransferRoute (slot.ucd);
+  const bool isRpmbRoute = (route == ufs_rpmb::TransferRoute::rpmbQueryDescriptor ||
+                            route == ufs_rpmb::TransferRoute::rpmbLunCommand);
   if (route == ufs_rpmb::TransferRoute::rpmbQueryDescriptor) {
+    if (!hostInterruptMode ()) return kIOReturnNotReady;
     const ufs_rpmb::LowerGateState gate = hostRpmbLowerGateSnapshot ();
     if (ufs_rpmb::validateLowerQueryDescriptor (gate, slot.index, slot.ucd, direction, dataBytes, prds) != ufs_rpmb::Reject::none)
       return kIOReturnUnsupported;
   } else if (route == ufs_rpmb::TransferRoute::rpmbLunCommand) {
+    if (!hostInterruptMode ()) return kIOReturnNotReady;
     const ufs_rpmb::LowerGateState gate = hostRpmbLowerGateSnapshot ();
     if (ufs_rpmb::validateLowerCommand (gate, slot.index, slot.ucd, slot.data, direction, dataBytes, prds, kDataMax) != ufs_rpmb::Reject::none)
       return direction == 1u ? kIOReturnNotWritable : kIOReturnUnsupported;
@@ -153,16 +178,20 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
     return kIOReturnBadArgument;
   if (!timeoutUs || dataBytes > (prds ? kXferMax : kDataMax) || (dataBytes & 3) ||
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
-  if (!hostSlotClear (slot)) return kIOReturnNotReady;
-  gRootDiagnostic.command++;
-  gRootDiagnostic.type = slot.ucd[0];
-  gRootDiagnostic.lun = slot.ucd[2];
-  gRootDiagnostic.opcode = slot.ucd[gRootDiagnostic.type == 1 ? 16 : 12];
-  gRootDiagnostic.scsi = 0xffff;
-  gRootDiagnostic.response = 0;
-  gRootDiagnostic.protocol = 0;
-  gRootDiagnostic.residual = 0;
-  gRootDiagnostic.sense = 0;
+  if (isRpmbRoute) {
+    if (!hostRpmbSlotClear (slot)) return kIOReturnNotReady;
+  } else {
+    if (!hostSlotClear (slot)) return kIOReturnNotReady;
+    gRootDiagnostic.command++;
+    gRootDiagnostic.type = slot.ucd[0];
+    gRootDiagnostic.lun = slot.ucd[2];
+    gRootDiagnostic.opcode = slot.ucd[gRootDiagnostic.type == 1 ? 16 : 12];
+    gRootDiagnostic.scsi = 0xffff;
+    gRootDiagnostic.response = 0;
+    gRootDiagnostic.protocol = 0;
+    gRootDiagnostic.residual = 0;
+    gRootDiagnostic.sense = 0;
+  }
   uint8_t *utrd = slot.utrd;
   uint64_t ucdPhys = slot.ucdPhys;
   uint32_t *words = reinterpret_cast<uint32_t *> (utrd);
@@ -198,11 +227,12 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
 }
 
 static IOReturn hostIssueAsyncDirect (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
-                                      uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0)
+                                      uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0,
+                                      bool noRecoveryRequeue = false)
 {
   IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds);
   if (prep != kIOReturnSuccess) return prep;
-  if (!hostAsyncSubmitDirect (slot, *deadline)) return recordTransport (kIOReturnNotReady, *ocs);
+  if (!hostAsyncSubmitDirect (slot, *deadline, noRecoveryRequeue)) return recordTransport (kIOReturnNotReady, *ocs);
   return kIOReturnSuccess;
 }
 
@@ -264,12 +294,13 @@ static IOReturn hostAwait (const UfsSlot &slot, uint64_t deadline, uint32_t *ocs
 }
 
 static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint32_t *ocs,
-                            const UfsPrd *prd = nullptr, unsigned prds = 0, bool *live = nullptr)
+                            const UfsPrd *prd = nullptr, unsigned prds = 0, bool *live = nullptr,
+                            bool noRecoveryRequeue = false)
 {
   uint64_t deadline = 0;
   if (hostInterruptMode ()) {
     hostCpuQosBegin ();
-    IOReturn result = hostIssueAsyncDirect (slot, direction, dataBytes, timeoutUs, &deadline, ocs, prd, prds);
+    IOReturn result = hostIssueAsyncDirect (slot, direction, dataBytes, timeoutUs, &deadline, ocs, prd, prds, noRecoveryRequeue);
     if (result != kIOReturnSuccess) {
       hostCpuQosEnd ();
       return result;
@@ -281,6 +312,7 @@ static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t da
     hostCpuQosEnd ();
     return hostCompleteTransfer (slot, waitStatus, waitOcs, waitLive, ocs, live);
   }
+  if (noRecoveryRequeue) return kIOReturnNotReady;
   IOReturn result = hostIssue (slot, direction, dataBytes, timeoutUs, &deadline, ocs, prd, prds);
   return result != kIOReturnSuccess ? result : hostAwait (slot, deadline, ocs, live);
 }
@@ -409,12 +441,13 @@ static IOReturn hostScsiCheckResponse (const UfsSlot &slot, uint8_t lun, uint32_
 static IOReturn hostScsiDir (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,
                              uint32_t dataBytes, uint32_t timeoutUs, uint32_t *scsiStatus,
                              const UfsPrd *prd = nullptr, unsigned prds = 0,
-                             bool *live = nullptr, uint32_t *got = nullptr)
+                             bool *live = nullptr, uint32_t *got = nullptr,
+                             bool noRecoveryRequeue = false)
 {
   IOReturn status = hostScsiPrepare (slot, lun, cdb, cdbLength, direction, dataBytes, prds, scsiStatus);
   if (status != kIOReturnSuccess) return status;
   uint32_t ocs = 0xf;
-  status = hostSubmit (slot, direction ? direction : 0U, dataBytes, timeoutUs, &ocs, prd, prds, live);
+  status = hostSubmit (slot, direction ? direction : 0U, dataBytes, timeoutUs, &ocs, prd, prds, live, noRecoveryRequeue);
   if (status != kIOReturnSuccess) return status;
   return hostScsiCheckResponse (slot, lun, dataBytes, scsiStatus, got);
 }
@@ -493,6 +526,321 @@ static inline ufs_rpmb::LowerGateState hostRpmbLowerGateSnapshot (void)
 static inline void hostRpmbInvalidateOnSuspendLocked (void)
 {
   gRpmbSession.onSuspend ();
+}
+
+static inline bool hostRpmbControllerReadyLocked (void)
+{
+  return gHost.ready && !gHost.down && !hostAsyncDown () && !hostAsyncRecovering () && !gHostHeld && hostInterruptMode ();
+}
+
+// Non-blocking single-slot allocator exclusively for RPMB (NEVER calls hostSlotTake(),
+// NEVER sleeps in THREAD_UNINT, excludes reserved recovery slot kSlots - 1, and reserves
+// SlotEscrow ownership atomically under gSlotLock before returning).
+static inline bool hostRpmbSlotTryTake (UfsSlot *outSlot)
+{
+  if (!outSlot || !gSlotLock) return false;
+  IOLockLock (gSlotLock);
+  const bool ready = hostRpmbControllerReadyLocked () && !gSlotWaitHead &&
+                     gRpmbEscrow.hasCapacityForNewSubmit ();
+  int got = -1;
+  if (ready) {
+    got = gSlotPool.tryAlloc (false);
+    if (got >= 0) {
+      const unsigned idx = static_cast<unsigned> (got);
+      const bool isRecovery = (gSlotPool.count > 1u && idx == gSlotPool.recoverySlot);
+      if (isRecovery || !gRpmbEscrow.reserve (idx)) {
+        gSlotPool.free (idx);
+        got = -1;
+      }
+    }
+  }
+  IOLockUnlock (gSlotLock);
+  if (got < 0) return false;
+  *outSlot = ufsSlot (static_cast<unsigned> (got));
+  return true;
+}
+
+// Synchronized full-capacity (128 KiB) scrub-to-release for an RPMB slot outside gSlotLock.
+// Any dmaLive, lingering ref/mapping, or scrub verification failure permanently quarantines
+// the slot in SlotEscrow AND immediately latches gRpmbSession.onDmaQuarantine().
+static inline bool hostRpmbSlotRelease (const UfsSlot &slot, bool dmaLive)
+{
+  if (!gSlotLock) return false;
+  const bool released = ufs_rpmb::releaseSlotSynchronized (
+      gRpmbEscrow, slot.index, slot.data, kDataMax, dmaLive,
+      [] { IOLockLock (gSlotLock); },
+      [] { IOLockUnlock (gSlotLock); },
+      [] (unsigned idx) {
+        if (UfsSlotWaiter *waiter = gSlotWaitHead) {
+          if (gSlotPool.busy) --gSlotPool.busy;
+          gSlotWaitHead = waiter->next;
+          if (!gSlotWaitHead) gSlotWaitTail = nullptr;
+          waiter->slot = static_cast<int> (idx);
+          IOLockWakeup (gSlotLock, waiter, true);
+        } else {
+          gSlotPool.free (idx);
+        }
+      });
+  if (!released) {
+    IOLockLock (gSlotLock);
+    if (gRpmbEscrow.isQuarantineLatched ()) gRpmbSession.onDmaQuarantine ();
+    IOLockUnlock (gSlotLock);
+  }
+  return released;
+}
+
+// Execute one whitelisted Query READ DESCRIPTOR (opcode 0x01) under active claimTicket.
+// Enforces interrupt mode, non-blocking slot take, Layer 2a validation, noRecoveryRequeue=true,
+// 4-way length consistency, and full-capacity slot scrub/quarantine linkage.
+static inline IOReturn hostRpmbQueryDescriptor (const ufs_rpmb::ClaimTicket &claimTicket,
+                                                uint8_t idn, uint8_t index, uint32_t timeoutUs,
+                                                uint8_t *outBuf, uint16_t outCap, uint16_t *outGot,
+                                                bool *outQuarantined = nullptr)
+{
+  if (outGot) *outGot = 0u;
+  if (outQuarantined) *outQuarantined = false;
+  if (!outBuf || outCap < ufs_rpmb::minDescriptorBytes (idn, index) ||
+      outCap > ufs_rpmb::kUfsDescriptorMaxBytes || timeoutUs == 0u || !hostInterruptMode ()) {
+    return timeoutUs == 0u ? kIOReturnTimeout : kIOReturnNotReady;
+  }
+
+  UfsSlot slot = {};
+  if (!hostRpmbSlotTryTake (&slot)) return kIOReturnNotReady;
+
+  IOLockLock (gSlotLock);
+  const ufs_rpmb::SessionError bindErr = gRpmbSession.bindProbeStage (
+      claimTicket, slot.index, idn, index, outCap, hostRpmbControllerReadyLocked ());
+  IOLockUnlock (gSlotLock);
+  if (bindErr != ufs_rpmb::SessionError::ok) {
+    IOLockLock (gSlotLock);
+    (void) gRpmbEscrow.releaseRef (slot.index);
+    IOLockUnlock (gSlotLock);
+    (void) hostRpmbSlotRelease (slot, false);
+    return bindErr == ufs_rpmb::SessionError::quarantined ? kIOReturnLockedRead : kIOReturnNotReady;
+  }
+
+  IOReturn rc = kIOReturnNotReady;
+  bool submitted = false;
+  bool dmaLive = false;
+  ufs_rpmb::StageSubmitToken submitTok = {};
+  uint64_t hwDeadline = 0u;
+  uint32_t ocs = kUfsOcsInvalid;
+
+  if (hostRpmbClearUcd (slot)) {
+    uint8_t *ucd = slot.ucd;
+    ucd[0] = 0x16u;
+    ucd[3] = static_cast<uint8_t> (slot.entry);
+    ucd[5] = ufs_rpmb::kQueryFnStandardRead;
+    ucd[12] = ufs_rpmb::kQueryOpReadDescriptor;
+    ucd[13] = idn;
+    ucd[14] = index;
+    ucd[15] = 0u;
+    ufs_rpmb::storeBe16 (ucd + 18, outCap);
+    rc = hostPrepareTransfer (slot, 0u, 0u, timeoutUs, &hwDeadline, &ocs);
+  }
+
+  if (rc == kIOReturnSuccess) {
+    IOLockLock (gSlotLock);
+    const ufs_rpmb::SessionError armErr = gRpmbSession.armProbeSubmit (
+        claimTicket, slot.index, hostRpmbControllerReadyLocked (), &submitTok);
+    if (armErr == ufs_rpmb::SessionError::ok) (void) gRpmbEscrow.markHwSubmit (slot.index);
+    IOLockUnlock (gSlotLock);
+
+    if (armErr != ufs_rpmb::SessionError::ok) {
+      rc = armErr == ufs_rpmb::SessionError::quarantined ? kIOReturnLockedRead : kIOReturnNotReady;
+    } else {
+      submitted = true;
+      hostCpuQosBegin ();
+      if (!hostAsyncSubmitDirect (slot, hwDeadline, true)) {
+        hostCpuQosEnd ();
+        rc = kIOReturnNotReady;
+        IOLockLock (gSlotLock);
+        (void) gRpmbEscrow.markHwReturned (slot.index);
+        (void) gRpmbSession.completeProbeStage (claimTicket, submitTok);
+        IOLockUnlock (gSlotLock);
+      } else {
+        int waitStatus = kUfsAsyncIoError;
+        uint32_t waitOcs = kUfsOcsInvalid;
+        hostAsyncWaitDirect (slot.index, &waitStatus, &waitOcs, &dmaLive);
+        hostCpuQosEnd ();
+        IOLockLock (gSlotLock);
+        if (!dmaLive) (void) gRpmbEscrow.markHwReturned (slot.index);
+        const ufs_rpmb::SessionError doneErr = gRpmbSession.completeProbeStage (claimTicket, submitTok);
+        IOLockUnlock (gSlotLock);
+
+        if (dmaLive) {
+          rc = waitStatus == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError;
+        } else if (doneErr != ufs_rpmb::SessionError::ok) {
+          rc = kIOReturnNotReady;
+        } else if (waitStatus != kUfsAsyncOk || waitOcs != 0u) {
+          rc = waitStatus == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError;
+        } else {
+          ufsDmaRmb ();
+          const uint8_t *rsp = slot.ucd + kRspOffset;
+          const uint16_t dataSegLen = ufs_rpmb::loadBe16 (rsp + 10);
+          const uint16_t osfLen = ufs_rpmb::loadBe16 (rsp + 18);
+          const uint8_t *desc = rsp + ufs_rpmb::kQueryResponseHeaderBytes;
+          const uint16_t minDesc = ufs_rpmb::minDescriptorBytes (idn, index);
+          const bool hdrOk = (rsp[0] == 0x36u && rsp[2] == 0u && rsp[3] == static_cast<uint8_t> (slot.entry) &&
+                              rsp[6] == 0u && rsp[8] == 0u && rsp[12] == ufs_rpmb::kQueryOpReadDescriptor &&
+                              rsp[13] == idn && rsp[14] == index && rsp[15] == 0u);
+          if (!hdrOk || dataSegLen < minDesc ||
+              !ufs_rpmb::validateDescriptorResponseLengths (outCap, dataSegLen, osfLen, desc[0],
+                                                            minDesc, ufs_rpmb::kQueryResponseDataMax)) {
+            rc = kIOReturnIOError;
+          } else {
+            memcpy (outBuf, desc, dataSegLen);
+            if (outGot) *outGot = dataSegLen;
+            rc = kIOReturnSuccess;
+          }
+        }
+      }
+    }
+  }
+
+  if (!submitted) {
+    IOLockLock (gSlotLock);
+    (void) gRpmbSession.cancelUnarmedProbeStage (claimTicket, slot.index);
+    IOLockUnlock (gSlotLock);
+  }
+  IOLockLock (gSlotLock);
+  (void) gRpmbEscrow.releaseRef (slot.index);
+  IOLockUnlock (gSlotLock);
+  if (!hostRpmbSlotRelease (slot, dmaLive)) {
+    if (outQuarantined) *outQuarantined = true;
+    rc = kIOReturnLockedRead;
+  }
+  return rc;
+}
+
+// Execute one bound LU 0xC4 SCSI stage (TUR, SPO, or SPI) with noRecoveryRequeue=true,
+// per-slot response/sense parsing (zero gRootDiagnostic access), and SlotEscrow linkage.
+// For SPI, caller passes a copyFn invoked via deliverSynchronized BEFORE slot release!
+template <class DeliverFn>
+static inline IOReturn hostRpmbRunScsiStage (const ufs_rpmb::TxnTicket &txnTicket,
+                                             ufs_rpmb::LowerOp op,
+                                             const uint8_t *cdb, unsigned cdbLen,
+                                             unsigned direction, uint32_t dataBytes,
+                                             const uint8_t *outPayload, uint32_t timeoutUs,
+                                             ufs_rpmb::ScsiResponseInfo *outResp,
+                                             DeliverFn &&deliverFn,
+                                             bool *outQuarantined = nullptr)
+{
+  if (outResp) *outResp = {};
+  if (outQuarantined) *outQuarantined = false;
+  if (!cdb || !cdbLen || cdbLen > 16u || timeoutUs == 0u || !hostInterruptMode () ||
+      dataBytes > kDataMax || (dataBytes & 3u) != 0u) {
+    return timeoutUs == 0u ? kIOReturnTimeout : kIOReturnNotReady;
+  }
+
+  UfsSlot slot = {};
+  if (!hostRpmbSlotTryTake (&slot)) return kIOReturnNotReady;
+
+  IOLockLock (gSlotLock);
+  const ufs_rpmb::SessionError bindErr = gRpmbSession.bindTxnStage (
+      txnTicket, slot.index, op, hostRpmbControllerReadyLocked ());
+  IOLockUnlock (gSlotLock);
+  if (bindErr != ufs_rpmb::SessionError::ok) {
+    IOLockLock (gSlotLock);
+    (void) gRpmbEscrow.releaseRef (slot.index);
+    IOLockUnlock (gSlotLock);
+    (void) hostRpmbSlotRelease (slot, false);
+    return bindErr == ufs_rpmb::SessionError::quarantined ? kIOReturnLockedRead : kIOReturnNotReady;
+  }
+
+  IOReturn rc = kIOReturnNotReady;
+  bool submitted = false;
+  bool dmaLive = false;
+  ufs_rpmb::StageSubmitToken submitTok = {};
+  uint64_t hwDeadline = 0u;
+  uint32_t ocs = kUfsOcsInvalid;
+
+  if (hostRpmbClearUcd (slot)) {
+    if (direction == 1u && dataBytes > 0u) {
+      if (!outPayload) rc = kIOReturnBadArgument;
+      else memcpy (slot.data, outPayload, dataBytes);
+    }
+    if (rc != kIOReturnBadArgument) {
+      uint8_t *ucd = slot.ucd;
+      const uint8_t tag = static_cast<uint8_t> (slot.entry);
+      ucd[0] = 0x01u;
+      ucd[1] = direction == 2u ? 0x40u : direction == 1u ? 0x20u : 0x00u;
+      ucd[2] = ufs_rpmb::kRpmbLun;
+      ucd[3] = tag;
+      putBe32 (ucd + 12, dataBytes);
+      for (unsigned i = 0; i < cdbLen; ++i) ucd[16 + i] = cdb[i];
+      rc = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, &hwDeadline, &ocs);
+    }
+  }
+
+  if (rc == kIOReturnSuccess) {
+    IOLockLock (gSlotLock);
+    const ufs_rpmb::SessionError armErr = gRpmbSession.armTxnSubmit (
+        txnTicket, slot.index, op, hostRpmbControllerReadyLocked (), &submitTok);
+    if (armErr == ufs_rpmb::SessionError::ok) (void) gRpmbEscrow.markHwSubmit (slot.index);
+    IOLockUnlock (gSlotLock);
+
+    if (armErr != ufs_rpmb::SessionError::ok) {
+      rc = armErr == ufs_rpmb::SessionError::quarantined ? kIOReturnLockedRead : kIOReturnNotReady;
+    } else {
+      submitted = true;
+      hostCpuQosBegin ();
+      if (!hostAsyncSubmitDirect (slot, hwDeadline, true)) {
+        hostCpuQosEnd ();
+        rc = kIOReturnNotReady;
+        IOLockLock (gSlotLock);
+        (void) gRpmbEscrow.markHwReturned (slot.index);
+        (void) gRpmbSession.completeTxnStage (txnTicket, submitTok, false);
+        IOLockUnlock (gSlotLock);
+      } else {
+        int waitStatus = kUfsAsyncIoError;
+        uint32_t waitOcs = kUfsOcsInvalid;
+        hostAsyncWaitDirect (slot.index, &waitStatus, &waitOcs, &dmaLive);
+        hostCpuQosEnd ();
+
+        ufs_rpmb::ScsiResponseInfo respInfo = {};
+        bool stageOk = false;
+        if (!dmaLive && waitStatus == kUfsAsyncOk && waitOcs == 0u) {
+          ufsDmaRmb ();
+          respInfo = ufs_rpmb::parseRpmbScsiResponse (
+              slot.ucd + kRspOffset, static_cast<uint8_t> (slot.entry), dataBytes);
+          stageOk = respInfo.ok;
+        }
+        if (outResp) *outResp = respInfo;
+
+        IOLockLock (gSlotLock);
+        if (!dmaLive) (void) gRpmbEscrow.markHwReturned (slot.index);
+        const ufs_rpmb::SessionError doneErr = gRpmbSession.completeTxnStage (txnTicket, submitTok, stageOk);
+        IOLockUnlock (gSlotLock);
+
+        if (dmaLive) {
+          rc = waitStatus == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError;
+        } else if (doneErr != ufs_rpmb::SessionError::ok) {
+          rc = kIOReturnNotReady;
+        } else if (waitStatus != kUfsAsyncOk || waitOcs != 0u) {
+          rc = waitStatus == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError;
+        } else if (!respInfo.ok) {
+          rc = respInfo.protocolError ? kIOReturnIOError : kIOReturnNotReady;
+        } else {
+          rc = deliverFn (slot.data, dataBytes);
+        }
+      }
+    }
+  }
+
+  if (!submitted) {
+    IOLockLock (gSlotLock);
+    (void) gRpmbSession.cancelUnarmedTxnStage (txnTicket, slot.index, op);
+    IOLockUnlock (gSlotLock);
+  }
+  IOLockLock (gSlotLock);
+  (void) gRpmbEscrow.releaseRef (slot.index);
+  IOLockUnlock (gSlotLock);
+  if (!hostRpmbSlotRelease (slot, dmaLive)) {
+    if (outQuarantined) *outQuarantined = true;
+    rc = kIOReturnLockedRead;
+  }
+  return rc;
 }
 
 // Returns the slot to use; *pooled says whether it must be given back.

@@ -462,7 +462,9 @@ inline Reject validateReadRequest(const ReadRequest &req, const DescriptorInfo &
       expectedBytes64 > uint64_t(~uint32_t(0u))) {
     return Reject::arithmeticOverflow;
   }
-  if (uint64_t(req.outCapBytes) < expectedBytes64) {
+  if (uint64_t(req.outCapBytes) < expectedBytes64 ||
+      uint64_t(req.outCapBytes) > kMaxTransferBytes ||
+      (req.outCapBytes % kFrameBytes) != 0u) {
     return Reject::invalidTransferLength;
   }
 
@@ -475,9 +477,10 @@ inline Reject validateReadRequest(const ReadRequest &req, const DescriptorInfo &
     return Reject::unknownFrameReqType;
   }
 
-  // JEDEC JESD220 §12.4.2 Table 12.16: read request frames carry zero result, zero
-  // write_counter, zero MAC, and zero write data payload (reject mixed/malformed frames).
-  if (loadBe16(f + kFrameResultOffset) != 0u ||
+  // JEDEC JESD220 §12.4.2 Table 12.16: read request frames carry zero stuff bytes (0..195),
+  // zero MAC (196..227), zero write data (228..483), zero write_counter, and zero result.
+  if (!rangeAllZero(f, kFrameMacOffset) ||
+      loadBe16(f + kFrameResultOffset) != 0u ||
       loadBe32(f + kFrameWriteCounterOffset) != 0u ||
       !rangeAllZero(f + kFrameMacOffset, kFrameMacBytes) ||
       !rangeAllZero(f + kFrameDataOffset, kFrameDataBytes)) {
@@ -540,8 +543,11 @@ inline Reject validateLowerQueryDescriptor(const LowerGateState &gate, unsigned 
   if (!ucd) return Reject::invalidTransferLength;
   if (prds != 0u) return Reject::nonBouncePrdsForbidden;
   if (direction != 0u || dataBytes != 0u) return Reject::invalidTransferLength;
-  // Query Request UPIU: type 0x16, flags 0, standard read function 0x01, opcode 0x01.
-  if (ucd[0] != 0x16u || ucd[1] != 0u || ucd[2] != 0u || ucd[5] != kQueryFnStandardRead) {
+  // Query Request UPIU: type 0x16, flags 0, standard read function 0x01, opcode 0x01,
+  // and reserved UPIU/OSF bytes zeroed (JEDEC JESD220 §10.7.6).
+  if (ucd[0] != 0x16u || ucd[1] != 0u || ucd[2] != 0u || ucd[4] != 0u ||
+      ucd[5] != kQueryFnStandardRead || !rangeAllZero(ucd + 6, 6u) ||
+      ucd[16] != 0u || ucd[17] != 0u || !rangeAllZero(ucd + 20, 12u)) {
     return Reject::wrongUpiuTypeOrFlags;
   }
   const uint8_t opcode = ucd[12];
@@ -588,7 +594,7 @@ inline Reject validateLowerCommand(const LowerGateState &gate, unsigned slotInde
 
   if (!ucd) return Reject::invalidTransferLength;
   if (prds != 0u) return Reject::nonBouncePrdsForbidden;
-  if (ucd[0] != 0x01u) return Reject::wrongUpiuTypeOrFlags;
+  if (ucd[0] != 0x01u || !rangeAllZero(ucd + 4, 8u)) return Reject::wrongUpiuTypeOrFlags;
   if (ucd[2] != kRpmbLun) return Reject::wrongLun;
   if (dataBytes > bounceCapBytes || (dataBytes & 3u) != 0u) {
     return Reject::invalidTransferLength;
@@ -626,7 +632,8 @@ inline Reject validateLowerCommand(const LowerGateState &gate, unsigned slotInde
     if (reqType != kReqReadCounter && reqType != kReqAuthRead) {
       return Reject::unknownFrameReqType;
     }
-    if (loadBe16(slotData + kFrameResultOffset) != 0u ||
+    if (!rangeAllZero(slotData, kFrameMacOffset) ||
+        loadBe16(slotData + kFrameResultOffset) != 0u ||
         loadBe32(slotData + kFrameWriteCounterOffset) != 0u ||
         !rangeAllZero(slotData + kFrameMacOffset, kFrameMacBytes) ||
         !rangeAllZero(slotData + kFrameDataOffset, kFrameDataBytes)) {
@@ -1858,6 +1865,219 @@ inline SessionError deliverSynchronized(SessionManager &session, const TxnTicket
   unlockFn();
   return SessionError::ok;
 }
+
+// ============================================================================
+// 5. Per-Slot SCSI Response & Sense Parser (zero global gRootDiagnostic access)
+// ============================================================================
+
+struct ScsiResponseInfo {
+  bool ok = false;
+  bool protocolError = false;
+  uint32_t scsiStatus = 0xffffu;
+  uint8_t senseKey = 0u;
+  uint32_t residual = 0u;
+
+  bool isUnitAttention() const { return !protocolError && scsiStatus != 0u && senseKey == 0x06u; }
+};
+
+// Parses a completed Well-Known LU 0xC4 Response UPIU directly from this slot's own
+// response descriptor (slot.ucd + kRspOffset) without reading or writing gRootDiagnostic.
+inline ScsiResponseInfo parseRpmbScsiResponse(const uint8_t *rsp, uint8_t expectedTag,
+                                              uint32_t expectedBytes)
+{
+  ScsiResponseInfo info = {};
+  if (!rsp) {
+    info.protocolError = true;
+    return info;
+  }
+  const uint16_t dataSegLen = loadBe16(rsp + 10);
+  if (rsp[0] != 0x21u || rsp[3] != expectedTag || rsp[2] != kRpmbLun || rsp[8] != 0u ||
+      dataSegLen > kQueryResponseDataMax) {
+    info.protocolError = true;
+    return info;
+  }
+  info.scsiStatus = (uint32_t(rsp[6]) << 8) | uint32_t(rsp[7]);
+  info.residual = loadBe32(rsp + 12);
+  if (dataSegLen != 0u) {
+    if (dataSegLen < 2u) {
+      info.protocolError = true;
+      return info;
+    }
+    const uint16_t senseLen = loadBe16(rsp + 32);
+    if (senseLen > dataSegLen - 2u) {
+      info.protocolError = true;
+      return info;
+    }
+    const uint8_t *sense = rsp + 34;
+    if (senseLen >= 14u && ((sense[0] & 0x7fu) == 0x70u || (sense[0] & 0x7fu) == 0x71u)) {
+      info.senseKey = static_cast<uint8_t>(sense[2] & 0x0fu);
+    } else if (senseLen >= 4u && ((sense[0] & 0x7fu) == 0x72u || (sense[0] & 0x7fu) == 0x73u)) {
+      info.senseKey = static_cast<uint8_t>(sense[1] & 0x0fu);
+    }
+  }
+  if (info.scsiStatus != 0u) return info;
+  // Require exact transfer length (no overflow/underflow flags, zero residual).
+  if ((rsp[1] & 0x60u) != 0u || info.residual != 0u) {
+    info.protocolError = true;
+    return info;
+  }
+  (void)expectedBytes;
+  info.ok = true;
+  return info;
+}
+
+// ============================================================================
+// 6. Strict 2-Module Conservative Channel Exclusivity & Deadline Helper
+// ============================================================================
+
+// Within the strict 2-module scope (NativeUfs + PianoKeyboard, no global cross-driver
+// QTEE service), fail closed whenever PianoFingerprint may be active or cannot be proven
+// absent, or when no verified single PianoKeyboard runtime binding exists.
+inline ChannelState evaluateChannelExclusivity(bool fpBootArgOn, bool fpServiceLookupOk,
+                                               bool fpServicePresent, bool ownerBound)
+{
+  if (fpBootArgOn) return ChannelState::Occupied;
+  if (!fpServiceLookupOk) return ChannelState::Unknown;
+  if (fpServicePresent) return ChannelState::Occupied;
+  if (!ownerBound) return ChannelState::Unknown;
+  return ChannelState::Free;
+}
+
+// Clamps a single UFS command/query timeout to the remaining absolute handshake deadline.
+// Returns 0 when already expired (caller must fail closed without taking a slot).
+inline uint32_t clampTimeoutUs(uint32_t maxTimeoutUs, uint64_t nowMs, uint64_t deadlineMs)
+{
+  if (maxTimeoutUs == 0u) return 0u;
+  if (deadlineMs == 0u) return maxTimeoutUs;
+  if (nowMs >= deadlineMs) return 0u;
+  const uint64_t remMs = deadlineMs - nowMs;
+  const uint64_t remUs = remMs > (uint64_t(~uint32_t(0u)) / 1000u)
+                             ? uint64_t(~uint32_t(0u))
+                             : remMs * 1000u;
+  return remUs < uint64_t(maxTimeoutUs) ? static_cast<uint32_t>(remUs) : maxTimeoutUs;
+}
+
+// ============================================================================
+// 7. Single-Use Bidirectional Runtime Owner Binding (No Raw Pointers / No C ABI)
+// ============================================================================
+
+enum class BindError : uint8_t {
+  ok = 0,
+  disabled,
+  driverStopped,
+  invalidIdentity,
+  entropyUnavailable,
+  alreadyBound,
+  permanentlyUnbound,
+  notBound,
+  mismatch,
+};
+
+class OwnerBinder {
+ public:
+  enum class State : uint8_t {
+    Unbound = 0,
+    Bound = 1,
+    PermanentlyUnbound = 2,
+  };
+
+  void reset(bool enabled = false)
+  {
+    enabled_ = enabled;
+    stopped_ = false;
+    state_ = State::Unbound;
+    ownerId_ = 0u;
+    secureZero(&verifierToken_, sizeof(verifierToken_));
+  }
+
+  bool isEnabled() const { return enabled_; }
+  bool isBound() const { return enabled_ && !stopped_ && state_ == State::Bound && ownerId_ != 0u && verifierToken_ != 0u; }
+  bool isStopped() const { return stopped_; }
+  State state() const { return state_; }
+  uint64_t boundOwnerId() const { return isBound() ? ownerId_ : 0u; }
+
+  // Single-use atomic bind (caller holds gSlotLock after external IOKit OSMetaClass +
+  // IORegistry identity verification and read_random() entropy generation).
+  BindError bindOnce(uint64_t ownerId, uint64_t runtimeVerifierToken)
+  {
+    if (!enabled_) return BindError::disabled;
+    if (stopped_) return BindError::driverStopped;
+    if (state_ == State::Bound) return BindError::alreadyBound;
+    if (state_ == State::PermanentlyUnbound) return BindError::permanentlyUnbound;
+    if (ownerId == 0u) return BindError::invalidIdentity;
+    if (runtimeVerifierToken == 0u) return BindError::entropyUnavailable;
+    ownerId_ = ownerId;
+    verifierToken_ = runtimeVerifierToken;
+    state_ = State::Bound;
+    return BindError::ok;
+  }
+
+  // Verifies runtime (ownerId, attachGen, verifierToken) against the active binding.
+  bool verifyProof(const OwnerProof &proof, bool liveServiceActive) const
+  {
+    if (!isBound() || !liveServiceActive || !proof.wellFormed()) return false;
+    return proof.ownerId == ownerId_ && proof.verifierToken == verifierToken_;
+  }
+
+  // Holder-authenticated unbind (zeros verifierToken and permanently prevents re-bind/replay).
+  BindError unbind(uint64_t ownerId, uint64_t verifierToken)
+  {
+    if (state_ != State::Bound) return BindError::notBound;
+    if (ownerId == 0u || verifierToken == 0u || ownerId != ownerId_ || verifierToken != verifierToken_) {
+      return BindError::mismatch;
+    }
+    ownerId_ = 0u;
+    secureZero(&verifierToken_, sizeof(verifierToken_));
+    state_ = State::PermanentlyUnbound;
+    return BindError::ok;
+  }
+
+  void onDriverStop()
+  {
+    stopped_ = true;
+    ownerId_ = 0u;
+    secureZero(&verifierToken_, sizeof(verifierToken_));
+    state_ = State::PermanentlyUnbound;
+  }
+
+ private:
+  bool enabled_ = false;
+  bool stopped_ = false;
+  State state_ = State::Unbound;
+  uint64_t ownerId_ = 0u;
+  uint64_t verifierToken_ = 0u;
+};
+
+// Controlled internal IOService::callPlatformFunction selectors between PianoKeyboard and NativeUfs.
+// Zero raw RPMB read/write C ABI symbols are exported.
+inline constexpr char kPlatformFnBind[] = "native-ufs-rpmb-ro-bind";
+inline constexpr char kPlatformFnClaim[] = "native-ufs-rpmb-ro-claim";
+inline constexpr char kPlatformFnRead[] = "native-ufs-rpmb-ro-read";
+inline constexpr char kPlatformFnRelease[] = "native-ufs-rpmb-ro-release";
+inline constexpr char kPlatformFnUnbind[] = "native-ufs-rpmb-ro-unbind";
+
+struct OwnerBindOut {
+  uint64_t ownerId = 0u;
+  uint64_t verifierToken = 0u;
+};
+
+struct RpmbClaimArgs {
+  OwnerProof proof = {};
+  uint64_t deadlineMs = 0u;
+  DescriptorInfo *outDesc = nullptr;
+  LeaseToken *outLease = nullptr;
+};
+
+struct RpmbReadArgs {
+  LeaseToken lease = {};
+  OwnerProof proof = {};
+  const uint8_t *reqFrame = nullptr;
+  uint16_t expectedBlocks = 0u;
+  uint8_t *outFrames = nullptr;
+  uint32_t outCapBytes = 0u;
+  uint16_t *outReceivedBlocks = nullptr;
+  uint64_t deadlineMs = 0u;
+};
 
 }  // namespace ufs_rpmb
 

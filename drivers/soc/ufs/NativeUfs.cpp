@@ -18,6 +18,7 @@
 #include <IOKit/IOBSD.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
+#include <sys/random.h>
 
 #include "../../common/block-io/DiskIdentity.h"
 #include <kern/thread.h>
@@ -89,12 +90,13 @@ class NativeUfs : public IOService {
   bool fPowerSeenOn = false;   // the first setPowerState(on) came (an off before it is no system sleep)
   void joinPower (void);
   // Restricted read-only RPMB session methods owned exclusively by NativeUfs (UfsRpmbSession.h).
-  // Fail-closed in PR 2 until PR 3 connects a verified runtime owner binding and QTEE listener
-  // exclusivity gate; never exported as raw C ABI or userspace interfaces.
+  // Verified via single-use runtime OSMetaClass + IORegistry + read_random() binding and
+  // conservative 2-module channel exclusivity; never exported as raw C ABI or userspace interfaces.
   __attribute__ ((visibility ("hidden")))
   IOReturn claimRpmbReadLease (const ufs_rpmb::OwnerProof &proof,
                                ufs_rpmb::DescriptorInfo *outDesc,
-                               ufs_rpmb::LeaseToken *outLease);
+                               ufs_rpmb::LeaseToken *outLease,
+                               uint64_t deadlineMs = 0u);
   __attribute__ ((visibility ("hidden")))
   IOReturn readRpmb (const ufs_rpmb::LeaseToken &lease,
                      const ufs_rpmb::OwnerProof &proof,
@@ -102,7 +104,8 @@ class NativeUfs : public IOService {
                      uint16_t expectedBlocks,
                      uint8_t *outFrames,
                      uint32_t outCapBytes,
-                     uint16_t *outReceivedBlocks);
+                     uint16_t *outReceivedBlocks,
+                     uint64_t deadlineMs = 0u);
   __attribute__ ((visibility ("hidden")))
   IOReturn releaseRpmbReadLease (const ufs_rpmb::LeaseToken &lease,
                                  const ufs_rpmb::OwnerProof &proof);
@@ -111,6 +114,8 @@ public:
   bool start (IOService *provider) override;
   void stop (IOService *provider) override;
   IOReturn setPowerState (unsigned long state, IOService *device) override;
+  IOReturn callPlatformFunction (const OSSymbol *functionName, bool waitForFunction,
+                                 void *param1, void *param2, void *param3, void *param4) override;
   void cancelSleep (void);   // UniXNU-piano: native-ufs-suspend-cancel=1 (RootPower.h ufsCancelWanted)
 };
 
@@ -413,7 +418,7 @@ struct UfsPrd;
 static uint64_t gDmaLimit = 0;
 static bool hostInterruptMode (void);
 static bool hostAsyncSubmit (const UfsSlot &slot, uint64_t deadline, UfsAsyncCallback cb, void *ctx);
-static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline);
+static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline, bool noRecoveryRequeue = false);
 static void hostAsyncWaitDirect (unsigned slotIndex, int *status, uint32_t *ocs, bool *live);
 static void hostAsyncDisarmTimeout (void);
 static bool hostAsyncDown (void);
@@ -622,14 +627,14 @@ static bool hostAsyncSubmit (const UfsSlot &slot, uint64_t deadline, UfsAsyncCal
 {
   return gAsyncEngine.submit (slot.index, slot.entry, deadline, cb, ctx);
 }
-static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline)
+static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline, bool noRecoveryRequeue)
 {
   UfsDirectWait &w = gDirectWait[slot.index];
   w.status = kUfsAsyncIoError;
   w.ocs = kUfsOcsInvalid;
   w.live = false;
   __atomic_store_n (&w.done, 0U, __ATOMIC_SEQ_CST);
-  return gAsyncEngine.submitDirect (slot.index, slot.entry, deadline);
+  return gAsyncEngine.submitDirect (slot.index, slot.entry, deadline, noRecoveryRequeue);
 }
 static void hostAsyncWaitDirect (unsigned slotIndex, int *status, uint32_t *ocs, bool *live)
 {
@@ -1512,62 +1517,428 @@ extern "C" int native_ufs_store_unmap (uint64_t rel, uint64_t blocks)
 }
 
 // ---- NativeUfs-managed read-only RPMB session boundary (UfsRpmbSession.h) ------------------------------------------
-// PR 2 owns the reusable session state machine, dual-layer validator, slot/epoch/DMA escrow,
-// and fail-closed caller/channel gates. Unreachable transport orchestration (descriptor probing
-// and two-phase SPO/SPI execution) is deferred to PR 3 once a verified runtime caller binding
-// and QTEE listener exclusivity probe exist; PR 2 rejects unverified callers immediately before
-// requesting entropy, acquiring locks, or touching hardware.
+// Single-use bidirectional runtime binding between NativeUfs and PianoKeyboard via
+// IOService::callPlatformFunction (zero public raw RPMB frame read/write C ABI symbols).
 namespace {
 
-// PR 3 precondition 1: verify live physical keyboard runtime ownership without compile-time
-// constants, function names, or bare stored pointers. Always fail-closed in PR 2.
-static bool hostRpmbVerifyOwner (const ufs_rpmb::OwnerProof &)
+static ufs_rpmb::OwnerBinder gRpmbBinder;
+static IOService *gBoundKeyboard = nullptr;
+
+static uint64_t hostRpmbNowMs (void)
 {
-  return false;
+  uint64_t ns = 0u;
+  absolutetime_to_nanoseconds (mach_absolute_time (), &ns);
+  return ns / 1000000ULL;
 }
 
-// PR 3 precondition 2: query QTEE listener occupancy outside gSlotLock so NativeUfs never
-// contends with or preempts PianoFingerprintQtee. Unknown state is fail-closed (never Free).
-static ufs_rpmb::ChannelState hostRpmbChannelState (void)
+static uint64_t hostRpmbRandomNonZero64 (void)
 {
-  return ufs_rpmb::ChannelState::Unknown;
+  uint64_t val = 0u;
+  for (unsigned attempt = 0u; attempt < 4u && val == 0u; ++attempt) {
+    read_random (&val, static_cast<unsigned int> (sizeof (val)));
+  }
+  return val;
+}
+
+static bool hostRpmbPropertyEqualsOne (IOService *svc, const char *key)
+{
+  if (!svc || !key) return false;
+  OSObject *obj = svc->copyProperty (key);
+  OSNumber *num = OSDynamicCast (OSNumber, obj);
+  const bool ok = (num != nullptr && num->unsigned32BitValue () == 1u);
+  OSSafeReleaseNULL (obj);
+  return ok;
+}
+
+// Conservative 2-module QTEE channel exclusivity check (outside gSlotLock):
+// Fail-closed (Occupied/Unknown) whenever piano-fp is enabled, any PianoFingerprint service
+// exists in IORegistry, lookup fails, or no single verified PianoKeyboard binding is active.
+// Never modifies fingerprint settings and never claims global arbitration over unknown third-party
+// QTEE consumers outside PianoFingerprint.
+static ufs_rpmb::ChannelState hostRpmbChannelState (bool requireBoundOwner = true)
+{
+  unsigned fpArg = 0u;
+  const bool fpParsed = PE_parse_boot_argn ("piano-fp", &fpArg, sizeof (fpArg));
+  const bool fpBootArgOn = fpParsed && fpArg != 0u;
+  bool fpLookupOk = false;
+  bool fpPresent = false;
+  if (!fpBootArgOn) {
+    OSDictionary *match = IOService::serviceMatching ("PianoFingerprint");
+    if (match) {
+      fpLookupOk = true;
+      IOService *fp = IOService::copyMatchingService (match);
+      match->release ();
+      if (fp) {
+        fpPresent = true;
+        fp->release ();
+      }
+    }
+  }
+  bool ownerBound = true;
+  if (requireBoundOwner) {
+    ownerBound = false;
+    if (gSlotLock) {
+      IOLockLock (gSlotLock);
+      ownerBound = gRpmbBinder.isBound () && gBoundKeyboard != nullptr;
+      IOLockUnlock (gSlotLock);
+    }
+  }
+  return ufs_rpmb::evaluateChannelExclusivity (fpBootArgOn, fpLookupOk, fpPresent, ownerBound);
+}
+
+// Runtime caller ownership check (never trusts external raw pointers; never invokes
+// IOService::release() or cross-module callbacks while holding gSlotLock).
+static bool hostRpmbVerifyOwner (const ufs_rpmb::OwnerProof &proof)
+{
+  if (!gSlotLock || !proof.wellFormed ()) return false;
+  IOService *retained = nullptr;
+  bool matched = false;
+  IOLockLock (gSlotLock);
+  if (gRpmbBinder.verifyProof (proof, gBoundKeyboard != nullptr)) {
+    matched = true;
+    retained = gBoundKeyboard;
+    retained->retain ();
+  }
+  IOLockUnlock (gSlotLock);
+  if (!matched || !retained) return false;
+  const bool live = !retained->isInactive () &&
+                    retained->getRegistryEntryID () == proof.ownerId &&
+                    hostRpmbPropertyEqualsOne (retained, "piano-cover-auth-effective") &&
+                    hostRpmbPropertyEqualsOne (retained, "piano-keyboard-auth-backend");
+  retained->release ();
+  return live;
+}
+
+static IOReturn hostRpmbBindOwner (IOService *caller, ufs_rpmb::OwnerBindOut *out)
+{
+  if (out) *out = {};
+  if (!gSlotLock || !caller || !out) return kIOReturnBadArgument;
+  if (!gRpmbSession.isEnabled ()) return kIOReturnUnsupported;
+  // Step 1 (outside gSlotLock): verify true IOKit OSMetaClass hierarchy, provider class,
+  // independent IORegistry active service identity, explicit auth gates, and channel exclusivity.
+  if (!OSDynamicCast (IOService, caller) || caller->metaCast ("PianoKeyboard") == nullptr) {
+    return kIOReturnNotPrivileged;
+  }
+  if (!OSDynamicCast (IOPlatformExpertDevice, caller->getProvider ()) || caller->isInactive ()) {
+    return kIOReturnNotPrivileged;
+  }
+  OSDictionary *match = IOService::serviceMatching ("PianoKeyboard");
+  if (!match) return kIOReturnNoMemory;
+  IOService *regSvc = IOService::copyMatchingService (match);
+  match->release ();
+  const bool sameInstance = (regSvc != nullptr && regSvc == caller);
+  OSSafeReleaseNULL (regSvc);
+  if (!sameInstance) return kIOReturnNotPrivileged;
+
+  if (!hostRpmbPropertyEqualsOne (caller, "piano-cover-auth-effective") ||
+      !hostRpmbPropertyEqualsOne (caller, "piano-keyboard-auth-backend")) {
+    return kIOReturnNotPrivileged;
+  }
+  if (hostRpmbChannelState (/*requireBoundOwner=*/false) != ufs_rpmb::ChannelState::Free) {
+    return kIOReturnExclusiveAccess;
+  }
+
+  const uint64_t ownerId = caller->getRegistryEntryID ();
+  const uint64_t token = hostRpmbRandomNonZero64 ();
+  if (ownerId == 0u || token == 0u) return kIOReturnError;
+
+  // Step 2 (under gSlotLock): single-use CAS bind (rejects duplicate or post-stop bind).
+  IOLockLock (gSlotLock);
+  const ufs_rpmb::BindError err = gRpmbBinder.bindOnce (ownerId, token);
+  if (err == ufs_rpmb::BindError::ok) {
+    caller->retain ();
+    gBoundKeyboard = caller;
+  }
+  IOLockUnlock (gSlotLock);
+  if (err != ufs_rpmb::BindError::ok) {
+    return err == ufs_rpmb::BindError::alreadyBound ? kIOReturnExclusiveAccess : kIOReturnNotPrivileged;
+  }
+  out->ownerId = ownerId;
+  out->verifierToken = token;
+  return kIOReturnSuccess;
+}
+
+static IOReturn hostRpmbUnbindOwner (const ufs_rpmb::OwnerProof &proof)
+{
+  if (!gSlotLock || proof.ownerId == 0u || proof.verifierToken == 0u) return kIOReturnNotPrivileged;
+  IOService *oldSvc = nullptr;
+  IOLockLock (gSlotLock);
+  const ufs_rpmb::BindError err = gRpmbBinder.unbind (proof.ownerId, proof.verifierToken);
+  if (err == ufs_rpmb::BindError::ok) {
+    gRpmbSession.revokeAll (ufs_rpmb::RevokeReason::holderRelease);
+    oldSvc = gBoundKeyboard;
+    gBoundKeyboard = nullptr;
+  }
+  IOLockUnlock (gSlotLock);
+  if (oldSvc) oldSvc->release ();
+  return err == ufs_rpmb::BindError::ok ? kIOReturnSuccess : kIOReturnNotPrivileged;
+}
+
+static IOReturn sessionErrorToIoReturn (ufs_rpmb::SessionError err)
+{
+  switch (err) {
+    case ufs_rpmb::SessionError::ok: return kIOReturnSuccess;
+    case ufs_rpmb::SessionError::disabled: return kIOReturnUnsupported;
+    case ufs_rpmb::SessionError::unverifiedOwner:
+    case ufs_rpmb::SessionError::notOwner: return kIOReturnNotPrivileged;
+    case ufs_rpmb::SessionError::channelUnverified:
+    case ufs_rpmb::SessionError::channelOccupied:
+    case ufs_rpmb::SessionError::alreadyActive: return kIOReturnExclusiveAccess;
+    case ufs_rpmb::SessionError::quarantined: return kIOReturnLockedRead;
+    case ufs_rpmb::SessionError::busy: return kIOReturnBusy;
+    case ufs_rpmb::SessionError::invalidRange: return kIOReturnBadArgument;
+    case ufs_rpmb::SessionError::quotaExhausted: return kIOReturnOverrun;
+    default: return kIOReturnNotReady;
+  }
 }
 
 }  // namespace
 
 IOReturn NativeUfs::claimRpmbReadLease (const ufs_rpmb::OwnerProof &proof,
                                         ufs_rpmb::DescriptorInfo *outDesc,
-                                        ufs_rpmb::LeaseToken *outLease)
+                                        ufs_rpmb::LeaseToken *outLease,
+                                        uint64_t deadlineMs)
 {
   if (outDesc) *outDesc = {};
   if (outLease) *outLease = {};
+  if (!gSlotLock) return kIOReturnNotReady;
   if (!hostRpmbVerifyOwner (proof) || !proof.wellFormed ()) return kIOReturnNotPrivileged;
-  const ufs_rpmb::ChannelState ch = hostRpmbChannelState ();
+  const ufs_rpmb::ChannelState ch = hostRpmbChannelState (/*requireBoundOwner=*/true);
   if (ch != ufs_rpmb::ChannelState::Free) return kIOReturnExclusiveAccess;
-  return kIOReturnUnsupported;
+
+  ufs_rpmb::ClaimTicket claimTicket = {};
+  IOLockLock (gSlotLock);
+  const ufs_rpmb::SessionError beginErr = gRpmbSession.claimBegin (
+      proof, true, ch, hostRpmbControllerReadyLocked (), &claimTicket);
+  IOLockUnlock (gSlotLock);
+  if (beginErr != ufs_rpmb::SessionError::ok) return sessionErrorToIoReturn (beginErr);
+
+  uint8_t descBuf[ufs_rpmb::kUfsDescriptorMaxBytes] = {};
+  uint16_t got = 0u, specVersion = 0u;
+  uint8_t rwSize = 0u;
+  ufs_rpmb::DescriptorInfo descInfo = {};
+  bool quarantined = false;
+
+  auto queryStage = [&] (uint8_t idn, uint8_t idx) -> IOReturn {
+    const uint32_t tmoUs = ufs_rpmb::clampTimeoutUs (ufs_rpmb::kQueryTimeoutUs, hostRpmbNowMs (), deadlineMs);
+    if (tmoUs == 0u) return kIOReturnTimeout;
+    got = 0u;
+    return hostRpmbQueryDescriptor (claimTicket, idn, idx, tmoUs, descBuf,
+                                    ufs_rpmb::kUfsDescriptorMaxBytes, &got, &quarantined);
+  };
+
+  IOReturn rc = queryStage (ufs_rpmb::kDescIdnDevice, 0u);
+  if (rc == kIOReturnSuccess &&
+      ufs_rpmb::parseDeviceDescriptor (descBuf, got, &specVersion) != ufs_rpmb::DescReject::none) {
+    rc = kIOReturnUnsupported;
+  }
+  if (rc == kIOReturnSuccess) {
+    rc = queryStage (ufs_rpmb::kDescIdnGeometry, 0u);
+    if (rc == kIOReturnSuccess &&
+        ufs_rpmb::parseGeometryDescriptor (descBuf, got, &rwSize) != ufs_rpmb::DescReject::none) {
+      rc = kIOReturnUnsupported;
+    }
+  }
+  if (rc == kIOReturnSuccess) {
+    rc = queryStage (ufs_rpmb::kDescIdnUnit, ufs_rpmb::kRpmbLun);
+    if (rc == kIOReturnSuccess &&
+        ufs_rpmb::parseRpmbUnitDescriptor (specVersion, rwSize, descBuf, got, &descInfo) != ufs_rpmb::DescReject::none) {
+      rc = kIOReturnUnsupported;
+    }
+  }
+  ufs_rpmb::secureZero (descBuf, sizeof (descBuf));
+
+  if (rc != kIOReturnSuccess) {
+    IOLockLock (gSlotLock);
+    (void) gRpmbSession.claimAbort (claimTicket);
+    IOLockUnlock (gSlotLock);
+    return quarantined ? kIOReturnLockedRead : rc;
+  }
+
+  const uint64_t entropy = hostRpmbRandomNonZero64 ();
+  ufs_rpmb::LeaseToken lease = {};
+  IOLockLock (gSlotLock);
+  const ufs_rpmb::SessionError finErr = gRpmbSession.claimFinish (
+      claimTicket, descInfo, entropy, hostRpmbControllerReadyLocked (), &lease);
+  IOLockUnlock (gSlotLock);
+  if (finErr != ufs_rpmb::SessionError::ok) return sessionErrorToIoReturn (finErr);
+  if (outDesc) *outDesc = descInfo;
+  if (outLease) *outLease = lease;
+  return kIOReturnSuccess;
 }
 
-IOReturn NativeUfs::readRpmb (const ufs_rpmb::LeaseToken &,
+IOReturn NativeUfs::readRpmb (const ufs_rpmb::LeaseToken &lease,
                               const ufs_rpmb::OwnerProof &proof,
-                              const uint8_t[ufs_rpmb::kFrameBytes],
-                              uint16_t,
+                              const uint8_t reqFrame[ufs_rpmb::kFrameBytes],
+                              uint16_t expectedBlocks,
                               uint8_t *outFrames,
                               uint32_t outCapBytes,
-                              uint16_t *outReceivedBlocks)
+                              uint16_t *outReceivedBlocks,
+                              uint64_t deadlineMs)
 {
   if (outReceivedBlocks) *outReceivedBlocks = 0u;
+  if (!gSlotLock) return kIOReturnNotReady;
   if (!hostRpmbVerifyOwner (proof) || !proof.wellFormed ()) return kIOReturnNotPrivileged;
-  if (outFrames && outCapBytes && outCapBytes <= ufs_rpmb::kMaxTransferBytes) {
-    ufs_rpmb::secureZero (outFrames, outCapBytes);
+
+  auto failZeroOut = [&] (IOReturn err) -> IOReturn {
+    if (outFrames && outCapBytes && outCapBytes <= ufs_rpmb::kMaxTransferBytes) {
+      ufs_rpmb::secureZero (outFrames, outCapBytes);
+    }
+    if (outReceivedBlocks) *outReceivedBlocks = 0u;
+    return err;
+  };
+
+  if (!reqFrame || !outFrames || !outReceivedBlocks ||
+      expectedBlocks == 0u || expectedBlocks > ufs_rpmb::kMaxReadBlocks ||
+      outCapBytes < uint32_t (expectedBlocks) * ufs_rpmb::kFrameBytes ||
+      outCapBytes > ufs_rpmb::kMaxTransferBytes) {
+    return failZeroOut (kIOReturnBadArgument);
   }
-  return kIOReturnUnsupported;
+
+  ufs_rpmb::TxnTicket txnTicket = {};
+  ufs_rpmb::DescriptorInfo desc = {};
+  IOLockLock (gSlotLock);
+  const ufs_rpmb::SessionError beginErr = gRpmbSession.beginRead (
+      lease, proof, true, hostRpmbControllerReadyLocked (), &txnTicket, &desc);
+  IOLockUnlock (gSlotLock);
+  if (beginErr != ufs_rpmb::SessionError::ok) return failZeroOut (sessionErrorToIoReturn (beginErr));
+
+  auto abortAndFail = [&] (IOReturn err) -> IOReturn {
+    IOLockLock (gSlotLock);
+    (void) gRpmbSession.abortRead (txnTicket);
+    IOLockUnlock (gSlotLock);
+    return failZeroOut (err);
+  };
+
+  // Layer 1 upper request validation (read-only 0x0002/0x0004, stuff[0..195]==0, bounds).
+  const ufs_rpmb::ReadRequest req { reqFrame, ufs_rpmb::kFrameBytes, expectedBlocks, outFrames, outCapBytes };
+  ufs_rpmb::ValidatedReadRequest validated = {};
+  const ufs_rpmb::Reject l1 = ufs_rpmb::validateReadRequest (req, desc, &validated);
+  if (l1 != ufs_rpmb::Reject::none) {
+    return abortAndFail (l1 == ufs_rpmb::Reject::writeFrameForbidden ? kIOReturnNotWritable : kIOReturnBadArgument);
+  }
+
+  IOLockLock (gSlotLock);
+  const ufs_rpmb::SessionError bindRangeErr = gRpmbSession.bindReadRange (
+      txnTicket, validated, hostRpmbControllerReadyLocked ());
+  IOLockUnlock (gSlotLock);
+  if (bindRangeErr != ufs_rpmb::SessionError::ok) {
+    return abortAndFail (sessionErrorToIoReturn (bindRangeErr));
+  }
+
+  static constexpr uint32_t kRpmbScsiCapUs = 1500000u;  // 1500 ms per-stage cap inside 5000 ms handshake
+  bool quarantined = false;
+  auto noopDeliver = [] (const uint8_t *, uint32_t) -> IOReturn { return kIOReturnSuccess; };
+
+  // Stage 0: clear initial Unit Attention on Well-Known LU 0xC4 (<= 3 attempts, per-slot sense only).
+  static constexpr uint8_t kTurCdb[6] = {};
+  for (unsigned ua = 0u; ua < ufs_rpmb::kUnitAttentionClearMax; ++ua) {
+    const uint32_t tmoUs = ufs_rpmb::clampTimeoutUs (kRpmbScsiCapUs, hostRpmbNowMs (), deadlineMs);
+    if (tmoUs == 0u) return abortAndFail (kIOReturnTimeout);
+    ufs_rpmb::ScsiResponseInfo resp = {};
+    const IOReturn turRc = hostRpmbRunScsiStage (
+        txnTicket, ufs_rpmb::LowerOp::unitAttentionClear, kTurCdb, sizeof (kTurCdb), 0u, 0u,
+        nullptr, tmoUs, &resp, noopDeliver, &quarantined);
+    if (quarantined) return abortAndFail (kIOReturnLockedRead);
+    if (turRc == kIOReturnSuccess) break;
+    if (!resp.isUnitAttention () || ua + 1u == ufs_rpmb::kUnitAttentionClearMax) {
+      return abortAndFail (turRc);
+    }
+  }
+
+  // Stage 1: Security Protocol Out (0xB5) carrying the validated 512-byte read request frame.
+  uint8_t spoCdb[ufs_rpmb::kSecurityCdbBytes] = {};
+  ufs_rpmb::buildSecurityCdb (spoCdb, ufs_rpmb::kScsiSecurityProtocolOut, ufs_rpmb::kFrameBytes);
+  {
+    const uint32_t tmoUs = ufs_rpmb::clampTimeoutUs (kRpmbScsiCapUs, hostRpmbNowMs (), deadlineMs);
+    if (tmoUs == 0u) return abortAndFail (kIOReturnTimeout);
+    ufs_rpmb::ScsiResponseInfo resp = {};
+    const IOReturn spoRc = hostRpmbRunScsiStage (
+        txnTicket, ufs_rpmb::LowerOp::securityProtocolOut, spoCdb, sizeof (spoCdb), 1u,
+        ufs_rpmb::kFrameBytes, reqFrame, tmoUs, &resp, noopDeliver, &quarantined);
+    if (quarantined) return abortAndFail (kIOReturnLockedRead);
+    if (spoRc != kIOReturnSuccess) return abortAndFail (spoRc);
+  }
+
+  // Stage 2: Security Protocol In (0xA2) + revoke-synchronized delivery BEFORE slot release.
+  uint8_t spiCdb[ufs_rpmb::kSecurityCdbBytes] = {};
+  ufs_rpmb::buildSecurityCdb (spiCdb, ufs_rpmb::kScsiSecurityProtocolIn, validated.expectedBytes);
+  bool deliveredAttempted = false;
+  ufs_rpmb::SessionError deliverErr = ufs_rpmb::SessionError::controllerUnavailable;
+  const uint32_t spiTmoUs = ufs_rpmb::clampTimeoutUs (kRpmbScsiCapUs, hostRpmbNowMs (), deadlineMs);
+  if (spiTmoUs == 0u) return abortAndFail (kIOReturnTimeout);
+  ufs_rpmb::ScsiResponseInfo spiResp = {};
+  const IOReturn spiRc = hostRpmbRunScsiStage (
+      txnTicket, ufs_rpmb::LowerOp::securityProtocolIn, spiCdb, sizeof (spiCdb), 2u,
+      validated.expectedBytes, nullptr, spiTmoUs, &spiResp,
+      [&] (const uint8_t *slotData, uint32_t slotBytes) -> IOReturn {
+        deliveredAttempted = true;
+        deliverErr = ufs_rpmb::deliverSynchronized (
+            gRpmbSession, txnTicket, outFrames, outCapBytes, expectedBlocks, outReceivedBlocks,
+            [] { IOLockLock (gSlotLock); },
+            [] { IOLockUnlock (gSlotLock); },
+            [] { return hostRpmbControllerReadyLocked (); },
+            [slotData, slotBytes] (uint8_t *dst, uint32_t bytes) -> bool {
+              if (!slotData || bytes > slotBytes) return false;
+              memcpy (dst, slotData, bytes);
+              return true;
+            });
+        return sessionErrorToIoReturn (deliverErr);
+      },
+      &quarantined);
+
+  if (!deliveredAttempted) {
+    return abortAndFail (quarantined ? kIOReturnLockedRead : spiRc);
+  }
+  if (quarantined) {
+    return failZeroOut (kIOReturnLockedRead);
+  }
+  return spiRc;
 }
 
-IOReturn NativeUfs::releaseRpmbReadLease (const ufs_rpmb::LeaseToken &,
+IOReturn NativeUfs::releaseRpmbReadLease (const ufs_rpmb::LeaseToken &lease,
                                           const ufs_rpmb::OwnerProof &proof)
 {
+  if (!gSlotLock) return kIOReturnNotReady;
   if (!hostRpmbVerifyOwner (proof) || !proof.wellFormed ()) return kIOReturnNotPrivileged;
-  return kIOReturnUnsupported;
+  IOLockLock (gSlotLock);
+  const ufs_rpmb::SessionError err = gRpmbSession.release (lease, proof, true);
+  IOLockUnlock (gSlotLock);
+  return sessionErrorToIoReturn (err);
+}
+
+IOReturn NativeUfs::callPlatformFunction (const OSSymbol *functionName, bool waitForFunction,
+                                          void *param1, void *param2, void *param3, void *param4)
+{
+  if (functionName) {
+    if (functionName->isEqualTo (ufs_rpmb::kPlatformFnBind)) {
+      return hostRpmbBindOwner (static_cast<IOService *> (param1),
+                                static_cast<ufs_rpmb::OwnerBindOut *> (param2));
+    }
+    if (functionName->isEqualTo (ufs_rpmb::kPlatformFnClaim)) {
+      auto *args = static_cast<ufs_rpmb::RpmbClaimArgs *> (param1);
+      if (!args) return kIOReturnBadArgument;
+      return claimRpmbReadLease (args->proof, args->outDesc, args->outLease, args->deadlineMs);
+    }
+    if (functionName->isEqualTo (ufs_rpmb::kPlatformFnRead)) {
+      auto *args = static_cast<ufs_rpmb::RpmbReadArgs *> (param1);
+      if (!args) return kIOReturnBadArgument;
+      return readRpmb (args->lease, args->proof, args->reqFrame, args->expectedBlocks,
+                       args->outFrames, args->outCapBytes, args->outReceivedBlocks, args->deadlineMs);
+    }
+    if (functionName->isEqualTo (ufs_rpmb::kPlatformFnRelease)) {
+      const auto *lease = static_cast<const ufs_rpmb::LeaseToken *> (param1);
+      const auto *proof = static_cast<const ufs_rpmb::OwnerProof *> (param2);
+      if (!lease || !proof) return kIOReturnBadArgument;
+      return releaseRpmbReadLease (*lease, *proof);
+    }
+    if (functionName->isEqualTo (ufs_rpmb::kPlatformFnUnbind)) {
+      const auto *proof = static_cast<const ufs_rpmb::OwnerProof *> (param1);
+      if (!proof) return kIOReturnBadArgument;
+      return hostRpmbUnbindOwner (*proof);
+    }
+  }
+  return IOService::callPlatformFunction (functionName, waitForFunction, param1, param2, param3, param4);
 }
 
 // The boot logger can query this ABI, but it has no storage window.
@@ -2038,6 +2409,7 @@ bool NativeUfs::start (IOService *provider)
   unsigned rpmbRo = 0;
   PE_parse_boot_argn ("native-ufs-rpmb-ro", &rpmbRo, sizeof (rpmbRo));
   gRpmbSession.reset (rpmbRo == 1u);
+  gRpmbBinder.reset (rpmbRo == 1u);
   gRpmbEscrow.reset (kSlots - 1, kDataMax);  // Exclude reserved recovery slot (kSlots - 1).
   const bool started = startRoot (provider);
   rootDecide (started ? 1 : -1);
@@ -2078,6 +2450,7 @@ bool NativeUfs::startRoot (IOService *provider)
   __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
   IOLog ("NativeUfs: system disk partition %s: LBA %llu..%llu\n", kMacosName, layout.macos.first, layout.macos.last);
   if (gPowerArg) joinPower ();   // UniXNU-piano: native-ufs-suspend=1
+  registerService ();
   return true;
 }
 
@@ -2085,14 +2458,21 @@ void NativeUfs::stop (IOService *provider)
 {
   // Reject new submissions and fault tests before masking IRQs or draining async workers.
   if (gIrqLock) gAsyncEngine.closeSubmissions ();
-  // Synchronize gHost under gHost.lock and gRpmbSession strictly under gSlotLock
-  // (RootCommands.h), avoiding double-lock when hostSlotsInit aliases them.
+  // Synchronize gHost under gHost.lock and gRpmbSession/gRpmbBinder strictly under gSlotLock
+  // (RootCommands.h), avoiding double-lock when hostSlotsInit aliases them. Release any bound
+  // PianoKeyboard reference strictly outside locks to prevent lock inversion or UAF.
   IOLock *const slotLock = gSlotLock;
+  IOService *boundKbdToRelease = nullptr;
   if (gHost.lock) {
     IOLockLock (gHost.lock);
     gHost.down = true;
     gHost.ready = false;
-    if (slotLock == gHost.lock) gRpmbSession.onDriverStop ();
+    if (slotLock == gHost.lock) {
+      gRpmbSession.onDriverStop ();
+      gRpmbBinder.onDriverStop ();
+      boundKbdToRelease = gBoundKeyboard;
+      gBoundKeyboard = nullptr;
+    }
     IOLockUnlock (gHost.lock);
   } else {
     gHost.down = true;
@@ -2101,10 +2481,17 @@ void NativeUfs::stop (IOService *provider)
   if (slotLock && slotLock != gHost.lock) {
     IOLockLock (slotLock);
     gRpmbSession.onDriverStop ();
+    gRpmbBinder.onDriverStop ();
+    boundKbdToRelease = gBoundKeyboard;
+    gBoundKeyboard = nullptr;
     IOLockUnlock (slotLock);
   } else if (!slotLock) {
     gRpmbSession.onDriverStop ();
+    gRpmbBinder.onDriverStop ();
+    boundKbdToRelease = gBoundKeyboard;
+    gBoundKeyboard = nullptr;
   }
+  if (boundKbdToRelease) boundKbdToRelease->release ();
   const char *why = nullptr;
   hostCpuQosQuiesce ();
   hostAsyncDisarmTimeout ();

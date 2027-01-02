@@ -290,7 +290,12 @@ __attribute__ ((noinline)) void testLayer1UpperRequestValidation ()
   assert (checkReadReq (nullptr, kFrameBytes, 1u, out, outCap, desc) == Reject::invalidTransferLength);
   assert (checkReadReq (frame, kFrameBytes, 1u, nullptr, outCap, desc) == Reject::invalidTransferLength);
   assert (checkReadReq (frame, kFrameBytes - 1u, 1u, out, outCap, desc) == Reject::invalidTransferLength);
+  assert (checkReadReq (frame, kFrameBytes, 1u, out, 0u, desc) == Reject::invalidTransferLength);
   assert (checkReadReq (frame, kFrameBytes, 1u, out, kFrameBytes - 1u, desc) == Reject::invalidTransferLength);
+  assert (checkReadReq (frame, kFrameBytes, 1u, out, kFrameBytes + 1u, desc) == Reject::invalidTransferLength);
+  assert (checkReadReq (frame, kFrameBytes, 1u, out, kMaxTransferBytes + 1u, desc) == Reject::invalidTransferLength);
+  assert (checkReadReq (frame, kFrameBytes, 1u, out, kMaxTransferBytes + kFrameBytes, desc) == Reject::invalidTransferLength);
+  assert (checkReadReq (frame, kFrameBytes, 1u, out, 24556u, desc) == Reject::invalidTransferLength);
   assert (checkReadReq (frame, kFrameBytes, 0u, out, outCap, desc) == Reject::outOfBounds);
   assert (checkReadReq (frame, kFrameBytes, 9u, out, outCap, desc) == Reject::outOfBounds);
   assert (checkReadReq (frame, kFrameBytes, 0xffffu, out, outCap, desc) == Reject::outOfBounds);
@@ -1123,6 +1128,25 @@ __attribute__ ((noinline)) void testSlotEscrowUnverifiableScrub (
   }
 }
 
+__attribute__ ((noinline)) void checkQuarantinedClaimRejected (ufs_rpmb::SessionManager &sm)
+{
+  ufs_rpmb::ClaimTicket ct = {};
+  const ufs_rpmb::OwnerProof proof { 0x4001u, 1u, 0x6001u };
+  assert (sm.claimBegin (proof, true, ufs_rpmb::ChannelState::Free, true, &ct) ==
+          ufs_rpmb::SessionError::quarantined);
+}
+
+__attribute__ ((noinline)) bool runEscrowFinishCheck (
+    ufs_rpmb::SlotEscrow &escrow, UfsSlotPool &pool, uint8_t *buf, size_t len, bool dmaLive,
+    bool *outFreed)
+{
+  *outFreed = false;
+  return escrow.finish (0u, buf, len, dmaLive, [&] (unsigned s) {
+    *outFreed = true;
+    (void) pool.free (s);
+  });
+}
+
 __attribute__ ((noinline)) void testSlotEscrowPendingOwnershipQuarantine (
     UfsSlotPool &pool, ufs_rpmb::SlotEscrow &escrow, ufs_rpmb::SessionManager &sm,
     std::vector<uint8_t> &bounce)
@@ -1151,10 +1175,8 @@ __attribute__ ((noinline)) void testSlotEscrowPendingOwnershipQuarantine (
     }
 
     bool freedOnQuarantine = false;
-    assert (!escrow.finish (0u, bounce.data (), bounce.size (), dmaLive, [&] (unsigned s) {
-      freedOnQuarantine = true;
-      (void) pool.free (s);
-    }));
+    assert (!runEscrowFinishCheck (escrow, pool, bounce.data (), bounce.size (), dmaLive,
+                                   &freedOnQuarantine));
     assert (!freedOnQuarantine && escrow.isQuarantined (0u) && escrow.isQuarantineLatched () &&
             !pool.isIdle ());
     for (uint8_t b : bounce) assert (b == 0x5Au);
@@ -1162,9 +1184,7 @@ __attribute__ ((noinline)) void testSlotEscrowPendingOwnershipQuarantine (
     sm.onDmaQuarantine ();
     sm.onControllerReset (true);
     assert (sm.isQuarantineLatched () && escrow.isQuarantined (0u));
-    ClaimTicket ct = {};
-    assert (sm.claimBegin ({ 0x4001u, 1u, 0x6001u }, true, ChannelState::Free, true, &ct) ==
-            SessionError::quarantined);
+    checkQuarantinedClaimRejected (sm);
   }
 }
 
@@ -1622,6 +1642,162 @@ __attribute__ ((noinline)) void testReleaseClearsBoundStage ()
   assert (!sm->hasSubmittedStage () && sm->abortRead (txn) == SessionError::ok);
 }
 
+__attribute__ ((noinline)) void testOwnerBinderAndChannelExclusivity ()
+{
+  using namespace ufs_rpmb;
+  OwnerBinder binder;
+  binder.reset (false);
+  assert (!binder.isEnabled () && !binder.isBound ());
+  assert (binder.bindOnce (0x101u, 0x9999u) == BindError::disabled);
+
+  binder.reset (true);
+  assert (binder.bindOnce (0u, 0x9999u) == BindError::invalidIdentity);
+  assert (binder.bindOnce (0x101u, 0u) == BindError::entropyUnavailable);
+  assert (binder.bindOnce (0x101u, 0xabcdu) == BindError::ok);
+  assert (binder.isBound () && binder.boundOwnerId () == 0x101u);
+
+  // Duplicate bind refused (single-use per boot).
+  assert (binder.bindOnce (0x101u, 0x1234u) == BindError::alreadyBound);
+  assert (binder.bindOnce (0x202u, 0x1234u) == BindError::alreadyBound);
+
+  // Verify proof: matching ownerId + token + non-zero attachGen + live active service.
+  const OwnerProof good { 0x101u, 1u, 0xabcdu };
+  assert (binder.verifyProof (good, true));
+  assert (!binder.verifyProof (good, false));  // inactive / stopping object rejected
+  assert (!binder.verifyProof ({ 0x102u, 1u, 0xabcdu }, true));
+  assert (!binder.verifyProof ({ 0x101u, 1u, 0xabceu }, true));
+  assert (!binder.verifyProof ({ 0x101u, 0u, 0xabcdu }, true));
+
+  // Non-owner unbind rejected without clearing binding.
+  assert (binder.unbind (0x102u, 0xabcdu) == BindError::mismatch);
+  assert (binder.unbind (0x101u, 0x1111u) == BindError::mismatch);
+  assert (binder.isBound () && binder.verifyProof (good, true));
+
+  // Holder unbind clears token and permanently blocks replay or re-bind.
+  assert (binder.unbind (0x101u, 0xabcdu) == BindError::ok);
+  assert (!binder.isBound () && !binder.verifyProof (good, true));
+  assert (binder.bindOnce (0x101u, 0x5555u) == BindError::permanentlyUnbound);
+
+  // Driver stop permanently invalidates active binding.
+  binder.reset (true);
+  assert (binder.bindOnce (0x303u, 0x7777u) == BindError::ok);
+  binder.onDriverStop ();
+  assert (binder.isStopped () && !binder.isBound ());
+  assert (!binder.verifyProof ({ 0x303u, 1u, 0x7777u }, true));
+  assert (binder.bindOnce (0x303u, 0x8888u) == BindError::driverStopped);
+
+  // Conservative 2-module channel exclusivity: Occupied and Unknown both fail closed.
+  assert (evaluateChannelExclusivity (true, true, false, true) == ChannelState::Occupied);
+  assert (evaluateChannelExclusivity (false, false, false, true) == ChannelState::Unknown);
+  assert (evaluateChannelExclusivity (false, true, true, true) == ChannelState::Occupied);
+  assert (evaluateChannelExclusivity (false, true, false, false) == ChannelState::Unknown);
+  assert (evaluateChannelExclusivity (false, true, false, true) == ChannelState::Free);
+}
+
+__attribute__ ((noinline)) void testPerSlotResponseAndReservedFields ()
+{
+  using namespace ufs_rpmb;
+  // 1. Per-slot SCSI response & sense parsing (zero global gRootDiagnostic access).
+  std::vector<uint8_t> rsp (512u, 0u);
+  rsp[0] = 0x21u;
+  rsp[2] = kRpmbLun;
+  rsp[3] = 7u;
+  ScsiResponseInfo info = parseRpmbScsiResponse (rsp.data (), 7u, 512u);
+  assert (info.ok && !info.protocolError && info.scsiStatus == 0u && !info.isUnitAttention ());
+
+  // Wrong tag / wrong LUN / overflow / residual -> protocol error.
+  assert (parseRpmbScsiResponse (rsp.data (), 8u, 512u).protocolError);
+  rsp[2] = 0x00u;
+  assert (parseRpmbScsiResponse (rsp.data (), 7u, 512u).protocolError);
+  rsp[2] = kRpmbLun;
+  rsp[1] = 0x20u;  // underflow flag
+  assert (parseRpmbScsiResponse (rsp.data (), 7u, 512u).protocolError);
+  rsp[1] = 0x00u;
+
+  // Fixed-format Unit Attention (sense key 0x06).
+  rsp[7] = 0x02u;  // CHECK CONDITION
+  storeBe16 (rsp.data () + 10, 20u);
+  storeBe16 (rsp.data () + 32, 18u);
+  rsp[34] = 0x70u;
+  rsp[36] = 0x06u;
+  info = parseRpmbScsiResponse (rsp.data (), 7u, 512u);
+  assert (!info.ok && !info.protocolError && info.scsiStatus == 0x02u && info.isUnitAttention ());
+
+  // Descriptor-format Unit Attention (sense key 0x06).
+  rsp[34] = 0x72u;
+  rsp[35] = 0x06u;
+  info = parseRpmbScsiResponse (rsp.data (), 7u, 512u);
+  assert (!info.ok && !info.protocolError && info.isUnitAttention ());
+
+  // 2. RPMB stuff bytes 0..195 & UPIU reserved header checks at Layer 1 and Layer 2.
+  const DescriptorInfo desc = makeValidDesc (1024u, 8u);
+  std::vector<uint8_t> frame (kFrameBytes, 0u);
+  std::vector<uint8_t> out (kMaxTransferBytes, 0u);
+  makeReadFrame (frame.data (), kReqAuthRead, 0u, 1u);
+  frame[120] = 0x01u;  // non-zero stuff byte in 0..195
+  assert (checkReadReq (frame.data (), kFrameBytes, 1u, out.data (), kMaxTransferBytes, desc) ==
+          Reject::malformedFrame);
+
+  LowerGateState gate = {};
+  gate.enabled = true;
+  gate.stageBound = true;
+  gate.stageSlot = 2u;
+  gate.stageOp = LowerOp::securityProtocolOut;
+  gate.boundRangeValid = true;
+  gate.expectedReqType = kReqAuthRead;
+  gate.startBlock = 0u;
+  gate.expectedBlocks = 1u;
+  gate.descriptor = desc;
+
+  uint8_t cdb[kSecurityCdbBytes] = {};
+  buildSecurityCdb (cdb, kScsiSecurityProtocolOut, kFrameBytes);
+  uint8_t ucd[32] = {};
+  makeScsiUcd (ucd, kRpmbLun, 0x20u, cdb, sizeof (cdb), kFrameBytes);
+  assert (validateLowerCommand (gate, 2u, ucd, frame.data (), 1u, kFrameBytes, 0u, kDataMax) ==
+          Reject::malformedFrame);
+  frame[120] = 0x00u;
+  assert (validateLowerCommand (gate, 2u, ucd, frame.data (), 1u, kFrameBytes, 0u, kDataMax) ==
+          Reject::none);
+
+  // Non-zero Command UPIU reserved byte 7 rejected at Layer 2b.
+  ucd[7] = 0x01u;
+  assert (validateLowerCommand (gate, 2u, ucd, frame.data (), 1u, kFrameBytes, 0u, kDataMax) ==
+          Reject::wrongUpiuTypeOrFlags);
+
+  // Non-zero Query Request UPIU reserved byte 24 rejected at Layer 2a.
+  LowerGateState qgate = {};
+  qgate.enabled = true;
+  qgate.stageBound = true;
+  qgate.stageSlot = 3u;
+  qgate.stageOp = LowerOp::queryDescriptor;
+  qgate.stageQueryIdn = kDescIdnDevice;
+  qgate.stageQueryIndex = 0u;
+  qgate.stageQueryBytes = kUfsDescriptorMaxBytes;
+  uint8_t qucd[32] = {};
+  makeQueryUcd (qucd, kQueryFnStandardRead, kQueryOpReadDescriptor, kDescIdnDevice, 0u, 0u,
+                kUfsDescriptorMaxBytes);
+  assert (validateLowerQueryDescriptor (qgate, 3u, qucd, 0u, 0u, 0u) == Reject::none);
+  qucd[24] = 0x01u;
+  assert (validateLowerQueryDescriptor (qgate, 3u, qucd, 0u, 0u, 0u) ==
+          Reject::wrongUpiuTypeOrFlags);
+
+  // 3. Deadline clamping and UfsSlotPool recovery slot exclusion (slot 31).
+  assert (clampTimeoutUs (200000u, 1000u, 1500u) == 200000u);
+  assert (clampTimeoutUs (200000u, 1450u, 1500u) == 50000u);
+  assert (clampTimeoutUs (200000u, 1500u, 1500u) == 0u);
+  assert (clampTimeoutUs (200000u, 1600u, 1500u) == 0u);
+
+  UfsSlotPool pool;
+  pool.init (32u);
+  assert (pool.recoverySlot == 31u && pool.poolCount () == 31u);
+  for (unsigned i = 0u; i < 31u; ++i) {
+    const int s = pool.tryAlloc (false);
+    assert (s >= 0 && static_cast<unsigned> (s) < 31u);
+  }
+  assert (pool.tryAlloc (false) == -1);
+  assert (pool.tryAlloc (true) == -1);
+}
+
 }  // namespace
 
 int main ()
@@ -1635,6 +1811,8 @@ int main ()
   testDeterministicRevokeAndDeliverySync ();
   testDeliveryNullOutputArgs ();
   testReleaseClearsBoundStage ();
+  testOwnerBinderAndChannelExclusivity ();
+  testPerSlotResponseAndReservedFields ();
   testSlotEscrowScrubbingAndQuarantine ();
   testPureStateConcurrencyStress ();
   std::printf ("ufs-rpmb-session (writes=%d): all pure-state tests passed\n", NATIVE_UFS_DATA_WRITES);
