@@ -153,6 +153,11 @@ inline void command(uint8_t out[kCommandWire], uint8_t cmd, uint8_t value) { mes
 // its 16-byte UID at +8) gets {0x32: key meta 00 00 00 02, a fixed 16-byte host challenge} ("offline auth"); the cover's challenge
 // (0x32, 16 bytes at +22) needs a 16-byte token {0x33} that only the helper computes (a secret this driver does not have).
 enum : uint8_t { kAuthInit = 0x31, kAuthS3t1 = 0x32, kAuthS5t1 = 0x33 };
+constexpr uint8_t kKeyMetaOfflineV2[4] = {0x00, 0x00, 0x00, 0x02};
+constexpr uint8_t kOfflineHostChallenge[16] = {
+  0x80, 0x3d, 0x84, 0x36, 0x29, 0x82, 0xde, 0x6a,
+  0x0e, 0x68, 0x1d, 0x3d, 0x6b, 0x32, 0xa5, 0xa6
+};
 inline void authInit(uint8_t out[kCommandWire])
 {
   static const uint8_t miauth[6] = {'M', 'I', 'A', 'U', 'T', 'H'};
@@ -160,9 +165,14 @@ inline void authInit(uint8_t out[kCommandWire])
 }
 inline void authS3t1(uint8_t out[kCommandWire])
 {
-  static const uint8_t payload[20] = {0x00, 0x00, 0x00, 0x02, 0x80, 0x3d, 0x84, 0x36, 0x29, 0x82, 0xde, 0x6a,
-                                      0x0e, 0x68, 0x1d, 0x3d, 0x6b, 0x32, 0xa5, 0xa6};
+  uint8_t payload[20];
+  for (unsigned i = 0; i < 4; ++i) payload[i] = kKeyMetaOfflineV2[i];
+  for (unsigned i = 0; i < 16; ++i) payload[4 + i] = kOfflineHostChallenge[i];
   message(out, kChannelAuth, kAuthS3t1, payload, sizeof payload);
+}
+inline void authS5t1(uint8_t out[kCommandWire], const uint8_t token[16])
+{
+  message(out, kChannelAuth, kAuthS5t1, token, 16);
 }
 
 struct Command {
@@ -277,7 +287,7 @@ inline Frame unpackFrame(const uint8_t frame[kFrameBytes], Report *out, unsigned
   return *count ? Frame::reports : Frame::empty;
 }
 
-enum class Vendor : uint8_t { none, attach, accel, authRequest, authInit, authChallenge, ack, state, other };
+enum class Vendor : uint8_t { none, attach, accel, authRequest, authInit, authChallenge, authResult, ack, state, other };
 inline const char *vendorName(Vendor v)
 {
   switch (v) {
@@ -287,6 +297,7 @@ inline const char *vendorName(Vendor v)
   case Vendor::authRequest: return "auth request";
   case Vendor::authInit: return "auth init";
   case Vendor::authChallenge: return "auth challenge";
+  case Vendor::authResult: return "auth result";
   case Vendor::ack: return "command ack";
   case Vendor::state: return "command state";
   case Vendor::other: return "other";
@@ -336,17 +347,28 @@ inline Vendor vendorKind(const Report &r, int *attached)
   case 0x24: return Vendor::authRequest;
   case 0x31: return Vendor::authInit;
   case 0x32: return Vendor::authChallenge;
+  case 0x22: return Vendor::authResult;
   case 0xf0: return Vendor::ack;
   case kCmdTouchpad: case kCmdBacklight: case kCmdKeyboardPower: case kCmdIndicator: return Vendor::state;
   default: return Vendor::other;
   }
 }
-// Whether a vendor message carries authentication material (the cover's UID, a challenge): never logged in full.
+inline bool validVendorChecksum(const Report &r)
+{
+  if (r.length < 12 || r.bytes[2] != 0x38 || r.bytes[3] != 0x80) return false;
+  const unsigned len = r.bytes[5];
+  return 6u + len < r.length && sum8(r.bytes, 6u + len) == r.bytes[6u + len];
+}
+inline bool validAttachReport(const Report &r)
+{
+  return validVendorChecksum(r) && r.bytes[4] == 0xa2 && r.bytes[5] >= 4;
+}
+// Whether a vendor message carries authentication material or result (UID, challenge, result): never logged in full.
 inline bool authPayload(const Report &r)
 {
   int attached;
   const Vendor v = vendorKind(r, &attached);
-  return v == Vendor::authInit || v == Vendor::authChallenge;
+  return v == Vendor::authInit || v == Vendor::authChallenge || v == Vendor::authResult;
 }
 
 // Vendor 0x28 {length 1, value 0|1}: keyboard cover sleep (0) or wake (1) report
