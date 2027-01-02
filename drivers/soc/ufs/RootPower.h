@@ -115,8 +115,14 @@ static void hostHoldSet (bool on)
 {
   IOLockLock (gSlotLock);
   gHostHeld = on;
-  if (on) gPower.held = gHoldWaits;
-  else IOLockWakeup (gSlotLock, &gHostHeld, false);
+  if (on) {
+    gPower.held = gHoldWaits;
+#ifdef DRIVERS_SOC_UFS_UFS_RPMB_SESSION_H
+    hostRpmbInvalidateOnSuspendLocked ();
+#endif
+  } else {
+    IOLockWakeup (gSlotLock, &gHostHeld, false);
+  }
   IOLockUnlock (gSlotLock);
 }
 

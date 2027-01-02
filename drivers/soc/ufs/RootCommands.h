@@ -3,6 +3,7 @@
 // leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 // Shared production command path. Included inside the root transport namespace.
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
+#include "UfsRpmbSession.h"
 // One command slot (RootTransportLayout.h): its request list entry, command descriptor and data area.
 struct UfsSlot {
   unsigned index;
@@ -97,13 +98,31 @@ static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 static uint64_t gStoreUnmapFloor;
 static unsigned storeMode ();
 
+// NativeUfs-owned read-only RPMB session and slot escrow state (UfsRpmbSession.h).
+// Synchronized strictly under gSlotLock (same lock as gSlotPool and gHostHeld); default OFF.
+static ufs_rpmb::SessionManager gRpmbSession;
+static ufs_rpmb::SlotEscrow gRpmbEscrow;
+static inline ufs_rpmb::LowerGateState hostRpmbLowerGateSnapshot (void);
+
 static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
                                      uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0)
 {
   *ocs = 15;
-  // Check the final UPIU before filling the transfer descriptor or ringing the doorbell. WRITE(10) and UNMAP are the only commands
-  // that change the medium, and both only inside the open store window.
-  if (direction == 1 || (slot.ucd[0] == 1 && (slot.ucd[16] == 0x2a || slot.ucd[16] == 0x42))) {
+  // Layer 2 lower-command independent read-only validation for Query READ DESCRIPTOR (0x01)
+  // and Well-Known LU 0xC4 SCSI commands. Normal Query (0x03/0x05/0x06) and normal LUN 0..5
+  // write/UNMAP protection below are 100% untouched.
+  const ufs_rpmb::TransferRoute route = ufs_rpmb::classifyTransferRoute (slot.ucd);
+  if (route == ufs_rpmb::TransferRoute::rpmbQueryDescriptor) {
+    const ufs_rpmb::LowerGateState gate = hostRpmbLowerGateSnapshot ();
+    if (ufs_rpmb::validateLowerQueryDescriptor (gate, slot.index, slot.ucd, direction, dataBytes, prds) != ufs_rpmb::Reject::none)
+      return kIOReturnUnsupported;
+  } else if (route == ufs_rpmb::TransferRoute::rpmbLunCommand) {
+    const ufs_rpmb::LowerGateState gate = hostRpmbLowerGateSnapshot ();
+    if (ufs_rpmb::validateLowerCommand (gate, slot.index, slot.ucd, slot.data, direction, dataBytes, prds, kDataMax) != ufs_rpmb::Reject::none)
+      return direction == 1u ? kIOReturnNotWritable : kIOReturnUnsupported;
+  } else if (direction == 1 || (slot.ucd[0] == 1 && (slot.ucd[16] == 0x2a || slot.ucd[16] == 0x42))) {
+    // Check the final UPIU before filling the transfer descriptor or ringing the doorbell. WRITE(10) and UNMAP are the only commands
+    // that change the medium, and both only inside the open store window.
 #if NATIVE_UFS_DATA_WRITES
     const uint8_t *cdb = slot.ucd + 16;
     if (slot.ucd[0] != 1 || slot.ucd[1] != 0x20 || slot.ucd[2] != 0 || direction != 1 || storeMode () != 2)
@@ -453,6 +472,26 @@ static void hostSlotsInit (unsigned count, IOLock *lock)
 {
   gSlotPool.init (count);
   gSlotLock = lock;
+}
+
+static inline ufs_rpmb::LowerGateState hostRpmbLowerGateSnapshot (void)
+{
+  ufs_rpmb::LowerGateState snap = {};
+  if (gSlotLock) IOLockLock (gSlotLock);
+  const bool usable = gHost.ready && !gHost.down && !hostAsyncDown () && !hostAsyncRecovering () && !gHostHeld;
+  snap = gRpmbSession.lowerGateSnapshot ();
+  if (!usable) {
+    snap.enabled = false;
+    snap.stageBound = false;
+    snap.boundRangeValid = false;
+  }
+  if (gSlotLock) IOLockUnlock (gSlotLock);
+  return snap;
+}
+
+static inline void hostRpmbInvalidateOnSuspendLocked (void)
+{
+  gRpmbSession.onSuspend ();
 }
 
 // Returns the slot to use; *pooled says whether it must be given back.

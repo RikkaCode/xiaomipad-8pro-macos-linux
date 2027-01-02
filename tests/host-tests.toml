@@ -2119,6 +2119,19 @@ paths = ["drivers/soc/ufs/", "drivers/common/smmu/SmmuAsid.h"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs -Idrivers/common/smmu drivers/soc/ufs/tests/coherent_dma.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "ufs-rpmb-session"
+paths = ["drivers/soc/ufs/"]
+run = '''
+for wr in 0 1; do
+  c++ -std=c++20 -O1 -Wall -Wextra -Werror -Wframe-larger-than=2048 -pthread \
+    -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -DNATIVE_UFS_DATA_WRITES="$wr" -Idrivers/soc/ufs \
+    drivers/soc/ufs/tests/rpmb_session.cpp -o "$OUT/t_$wr"
+  "$OUT/t_$wr"
+done
+'''
+
+[[test]]
 name = "video-irq"
 paths = ["drivers/soc/video/VideoIrq.h", "drivers/soc/video/tests/irq_host.cpp"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/video/tests/irq_host.cpp -o $OUT/t && $OUT/t"

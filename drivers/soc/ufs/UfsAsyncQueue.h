@@ -165,6 +165,7 @@ class UfsAsyncEngine {
     bool directWait = false;
     bool held = false;        // not rung: submitted during a recovery, or taken back by one
     bool takenBack = false;   // rung before the recovery: needs prepareRequeue and counts against kUfsRequeueMax
+    bool noRecoveryRequeue = false;  // nonce-bound RPMB command: never re-ring across reset
     int cause = kUfsAsyncFatal;
     unsigned requeues = 0;
     uint32_t entry = 0;
@@ -302,7 +303,7 @@ class UfsAsyncEngine {
   }
 
   bool submitInternal (unsigned slot, uint32_t entry, uint64_t deadline, bool directWait,
-                       UfsAsyncCallback cb, void *ctx)
+                       UfsAsyncCallback cb, void *ctx, bool noRecoveryRequeue = false)
   {
     if (slot >= maxSlots || entry >= 32 || !deadline || (!directWait && !cb)) return false;
     const uint64_t nowTick = port.now ();
@@ -315,6 +316,7 @@ class UfsAsyncEngine {
     slots[slot] = {};
     slots[slot].active = true;
     slots[slot].directWait = directWait;
+    slots[slot].noRecoveryRequeue = noRecoveryRequeue;
     slots[slot].entry = entry;
     slots[slot].bit = bit;
     slots[slot].submitTick = nowTick;
@@ -363,6 +365,7 @@ public:
   uint64_t recoveries = 0;      // recoveries started
   uint64_t recovered = 0;       // ... that brought the controller back
   uint64_t requeued = 0;        // commands rung again after one
+  uint64_t noRequeueFails = 0;  // noRecoveryRequeue commands failed instead of re-rung
   uint64_t heldSubmits = 0;     // commands submitted while one ran
   uint64_t devTicks = 0;
   uint64_t irq2cbTicks = 0;
@@ -384,7 +387,7 @@ public:
     readyTail = 0;
     for (unsigned i = 0; i < 32; ++i) entryToSlot[i] = -1;
     for (unsigned s = 0; s < kUfsMaxSlots; ++s) slots[s] = {};
-    irqCount = completions = timeouts = fatalCount = recoveries = recovered = requeued = heldSubmits = 0;
+    irqCount = completions = timeouts = fatalCount = recoveries = recovered = requeued = noRequeueFails = heldSubmits = 0;
     devTicks = irq2cbTicks = irq2cbCount = 0;
   }
 
@@ -453,15 +456,16 @@ public:
   }
 
   // Non-blocking callback submit: rings doorbell and delivers via deferred thread_call(s).
-  bool submit (unsigned slot, uint32_t entry, uint64_t deadline, UfsAsyncCallback cb, void *ctx)
+  bool submit (unsigned slot, uint32_t entry, uint64_t deadline, UfsAsyncCallback cb, void *ctx,
+               bool noRecoveryRequeue = false)
   {
-    return submitInternal (slot, entry, deadline, false, cb, ctx);
+    return submitInternal (slot, entry, deadline, false, cb, ctx, noRecoveryRequeue);
   }
 
   // Non-blocking direct-wait submit: rings doorbell and wakes the waiter directly from IRQ.
-  bool submitDirect (unsigned slot, uint32_t entry, uint64_t deadline)
+  bool submitDirect (unsigned slot, uint32_t entry, uint64_t deadline, bool noRecoveryRequeue = false)
   {
-    return submitInternal (slot, entry, deadline, true, nullptr, nullptr);
+    return submitInternal (slot, entry, deadline, true, nullptr, nullptr, noRecoveryRequeue);
   }
 
   // Primary interrupt handler (matching Linux ufshcd_intr / ufshcd_transfer_req_compl / ufshcd_check_errors).
@@ -700,7 +704,14 @@ public:
     }
     uint32_t prep = 0;   // taken-back slots to ring again
     for (unsigned s = 0; s < maxSlots; ++s) {
-      if (!slots[s].active || !slots[s].held || !slots[s].takenBack) continue;
+      if (!slots[s].active || !slots[s].held) continue;
+      if (slots[s].noRecoveryRequeue) {
+        // Nonce-bound RPMB commands must never be automatically re-rung across a reset.
+        ++noRequeueFails;
+        failLocked (s, slots[s].takenBack ? slots[s].cause : kUfsAsyncFatal, slots[s].takenBack && !stopped, d);
+        continue;
+      }
+      if (!slots[s].takenBack) continue;
       if (slots[s].requeues >= kUfsRequeueMax) { failLocked (s, slots[s].cause, false, d); continue; }
       ++slots[s].requeues;
       prep |= 1u << s;

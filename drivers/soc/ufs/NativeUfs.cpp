@@ -42,6 +42,7 @@
 #include "RootUnmap.h"
 #include "TransferPoll.h"
 #include "UfsAsyncQueue.h"
+#include "UfsRpmbSession.h"
 #include <Sm8750CpuQos.h>
 #include "UfsReset.h"
 #include "SmmuTakeover.h"
@@ -87,6 +88,21 @@ class NativeUfs : public IOService {
   bool fPowerJoined = false;   // UniXNU-piano: in the power tree (native-ufs-suspend=1, RootPower.h)
   bool fPowerSeenOn = false;   // the first setPowerState(on) came (an off before it is no system sleep)
   void joinPower (void);
+  // Restricted read-only RPMB session methods owned exclusively by NativeUfs (UfsRpmbSession.h).
+  // Fail-closed in PR 2 until PR 3 connects a verified runtime owner binding and QTEE listener
+  // exclusivity gate; never exported as raw C ABI or userspace interfaces.
+  IOReturn claimRpmbReadLease (const ufs_rpmb::OwnerProof &proof,
+                               ufs_rpmb::DescriptorInfo *outDesc,
+                               ufs_rpmb::LeaseToken *outLease);
+  IOReturn readRpmb (const ufs_rpmb::LeaseToken &lease,
+                     const ufs_rpmb::OwnerProof &proof,
+                     const uint8_t reqFrame[ufs_rpmb::kFrameBytes],
+                     uint16_t expectedBlocks,
+                     uint8_t *outFrames,
+                     uint32_t outCapBytes,
+                     uint16_t *outReceivedBlocks);
+  IOReturn releaseRpmbReadLease (const ufs_rpmb::LeaseToken &lease,
+                                 const ufs_rpmb::OwnerProof &proof);
 public:
   IOService *probe (IOService *provider, SInt32 *score) override;
   bool start (IOService *provider) override;
@@ -762,6 +778,13 @@ static bool hostRecoverRun (const char *reason)
   if (!ok) {
     gHost.down = true;
     gHost.ready = false;
+  }
+  // Always invalidate RPMB epoch, active lease, and cached descriptors across reset;
+  // quarantined DMA slots remain permanently isolated (never recycled on reset).
+  if (gSlotLock) {
+    IOLockLock (gSlotLock);
+    gRpmbSession.onControllerReset (stopped);
+    IOLockUnlock (gSlotLock);
   }
   const unsigned rung = gAsyncEngine.finishRecovery (ok, stopped);
   __atomic_fetch_add (ok ? &native_ufs_recoveries : &native_ufs_recover_failures, 1, __ATOMIC_RELAXED);
@@ -1481,6 +1504,65 @@ extern "C" int native_ufs_store_unmap (uint64_t rel, uint64_t blocks)
   return 1;
 }
 
+// ---- NativeUfs-managed read-only RPMB session boundary (UfsRpmbSession.h) ------------------------------------------
+// PR 2 owns the reusable session state machine, dual-layer validator, slot/epoch/DMA escrow,
+// and fail-closed caller/channel gates. Unreachable transport orchestration (descriptor probing
+// and two-phase SPO/SPI execution) is deferred to PR 3 once a verified runtime caller binding
+// and QTEE listener exclusivity probe exist; PR 2 rejects unverified callers immediately before
+// requesting entropy, acquiring locks, or touching hardware.
+namespace {
+
+// PR 3 precondition 1: verify live physical keyboard runtime ownership without compile-time
+// constants, function names, or bare stored pointers. Always fail-closed in PR 2.
+static bool hostRpmbVerifyOwner (const ufs_rpmb::OwnerProof &)
+{
+  return false;
+}
+
+// PR 3 precondition 2: query QTEE listener occupancy outside gSlotLock so NativeUfs never
+// contends with or preempts PianoFingerprintQtee. Unknown state is fail-closed (never Free).
+static ufs_rpmb::ChannelState hostRpmbChannelState (void)
+{
+  return ufs_rpmb::ChannelState::Unknown;
+}
+
+}  // namespace
+
+IOReturn NativeUfs::claimRpmbReadLease (const ufs_rpmb::OwnerProof &proof,
+                                        ufs_rpmb::DescriptorInfo *outDesc,
+                                        ufs_rpmb::LeaseToken *outLease)
+{
+  if (outDesc) *outDesc = {};
+  if (outLease) *outLease = {};
+  if (!hostRpmbVerifyOwner (proof) || !proof.wellFormed ()) return kIOReturnNotPrivileged;
+  const ufs_rpmb::ChannelState ch = hostRpmbChannelState ();
+  if (ch != ufs_rpmb::ChannelState::Free) return kIOReturnExclusiveAccess;
+  return kIOReturnUnsupported;
+}
+
+IOReturn NativeUfs::readRpmb (const ufs_rpmb::LeaseToken &,
+                              const ufs_rpmb::OwnerProof &proof,
+                              const uint8_t[ufs_rpmb::kFrameBytes],
+                              uint16_t,
+                              uint8_t *outFrames,
+                              uint32_t outCapBytes,
+                              uint16_t *outReceivedBlocks)
+{
+  if (outReceivedBlocks) *outReceivedBlocks = 0u;
+  if (!hostRpmbVerifyOwner (proof) || !proof.wellFormed ()) return kIOReturnNotPrivileged;
+  if (outFrames && outCapBytes && outCapBytes <= ufs_rpmb::kMaxTransferBytes) {
+    ufs_rpmb::secureZero (outFrames, outCapBytes);
+  }
+  return kIOReturnUnsupported;
+}
+
+IOReturn NativeUfs::releaseRpmbReadLease (const ufs_rpmb::LeaseToken &,
+                                          const ufs_rpmb::OwnerProof &proof)
+{
+  if (!hostRpmbVerifyOwner (proof) || !proof.wellFormed ()) return kIOReturnNotPrivileged;
+  return kIOReturnUnsupported;
+}
+
 // The boot logger can query this ABI, but it has no storage window.
 extern "C" int native_ufs_log_open (uint64_t *, uint64_t *, const char **why)
 {
@@ -1946,6 +2028,10 @@ bool NativeUfs::start (IOService *provider)
   unsigned diagnostic = 0;
   PE_parse_boot_argn ("native-ufs-diagnostics", &diagnostic, sizeof (diagnostic));
   gRootDiagnosticEnabled = diagnostic == 1;
+  unsigned rpmbRo = 0;
+  PE_parse_boot_argn ("native-ufs-rpmb-ro", &rpmbRo, sizeof (rpmbRo));
+  gRpmbSession.reset (rpmbRo == 1u);
+  gRpmbEscrow.reset (kSlots, kDataMax);
   const bool started = startRoot (provider);
   rootDecide (started ? 1 : -1);
   uint32_t faultTest = 0;
@@ -1994,10 +2080,12 @@ void NativeUfs::stop (IOService *provider)
   if (gIrqLock) gAsyncEngine.closeSubmissions ();
   if (gHost.lock) {
     IOLockLock (gHost.lock);
+    gRpmbSession.onDriverStop ();
     gHost.down = true;
     gHost.ready = false;
     IOLockUnlock (gHost.lock);
   } else {
+    gRpmbSession.onDriverStop ();
     gHost.down = true;
     gHost.ready = false;
   }
