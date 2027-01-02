@@ -2672,6 +2672,11 @@ paths = ["tools/build", "tools/build-support/", "image/apfs_vm.py", "image/trust
 run = "python3 -m unittest discover -s tests/build -p test_prebuilt.py"
 
 [[test]]
+name = "arm64-kit"
+paths = ["tools/prepare-arm64-kit", "pins/arm64-apfs.lock.toml", "pins/image-tools.lock.toml", "image/apfs_vm.py", "tools/build-support/host_env.py", "tools/build-support/arm64_cli.py", "tests/build/test_arm64_kit.py"]
+run = "python3 -m unittest discover -s tests/build -p test_arm64_kit.py"
+
+[[test]]
 name = "tablet-installer"
 paths = ["tests/installer/test_tablet.py", "tests/installer/test_setup_server.py", "tests/installer/test_bootstrap.py", "tests/installer/test_installer_image.py", "tools/installer-build", "tools/installer/", "tools/build-support/tablet.py", "boot/installer/", "image/macos_release.py"]
 run = """python3 tests/installer/test_tablet.py

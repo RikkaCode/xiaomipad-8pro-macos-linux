@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Prepare a verified offline AArch64 APFS kit directory (inputs/kit)."""
+import argparse, hashlib, os, platform, runpy, shutil, stat, struct, subprocess, sys, tempfile, tomllib
+from contextlib import contextmanager
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+DEB_ORIGIN = 'https://archive.ubuntu.com/ubuntu/'
+GUEST_DEB_KEYS = ('image_deb', 'common_headers_deb', 'headers_deb')
+EXTRACTED_BINS = ('qemu-system-aarch64', 'busybox', 'tar', 'getfattr', 'setfattr')
+EXTRACTED_LIBS = ('ld-linux-aarch64.so.1', 'libacl.so.1', 'libc.so.6', 'libpcre2-8.so.0', 'libselinux.so.1')
+EXEC_FILES = frozenset((*EXTRACTED_BINS, 'ld-linux-aarch64.so.1', 'mkapfs', 'apfsck'))
+SOURCE_TOOLS = ('apfsprogs', 'linux-apfs-rw')
+AMBIENT_ENV_KEYS = ('APFS_PREBUILT_DIR', 'APFS_GUEST_ROOT', 'APFSPROGS_ARCHIVE', 'LINUX_APFS_RW_ARCHIVE')
+REQUIRED_PROGS = ('/usr/bin/bwrap', 'dpkg-deb', 'objcopy', 'zstd', 'make', 'gcc', 'ar', 'strip', 'patch', 'tar')
+HELP_EPILOG = (
+    'Example:\n'
+    '  tools/prepare-arm64-kit --output "$INPUTS/kit"\n'
+    'Default (online): fetches 11 pinned Ubuntu packages and two pinned Git commits\n'
+    '  (apfsprogs, linux-apfs-rw) from pins/arm64-apfs.lock.toml and pins/image-tools.lock.toml.\n'
+    'Offline (--offline DIR): requires a flat dir with pre-supplied exact pinned .debs and\n'
+    '  source tarballs (apfsprogs-<sha8>.tar.gz, linux-apfs-rw-<sha8>.tar.gz).\n'
+    'Prerequisites: non-root native Linux aarch64, Python>=3.12, Ubuntu 26.04 arm64 with GCC 15,\n'
+    '  binutils, bubblewrap (/usr/bin/bwrap), dpkg (providing dpkg-deb), build-essential, libelf-dev,\n'
+    '  zstd, tar, patch, and git (online).\n'
+    'Host QEMU runtime libraries (e.g. dependencies of qemu-system-arm) are not bundled here and\n'
+    '  must be supplied on the host separately before bundling.\n'
+    'Output (--output DIR): new private 0700 dir outside repo with 14 flat files (0500/0400) for inputs/kit.\n'
+)
+
+def _need(ok, msg, exc=ValueError):
+    if not ok:
+        raise exc(msg)
+
+def _overlaps(a, b):
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+def sha256_file(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+def _run(cmd, env, **kw):
+    subprocess.run([str(c) for c in cmd], env=env, check=True, **kw)
+
+@contextmanager
+def scoped_env(updates):
+    saved = os.environ.copy()
+    try:
+        for key, value in updates.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = str(value)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+def clean_build_env(scratch):
+    return {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(scratch), 'TMPDIR': str(scratch), 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+
+def load_deb_pins(arm64_lock):
+    guest, guest_urls, pins = arm64_lock['guest'], arm64_lock['guest_deb_urls'], []
+    for key in GUEST_DEB_KEYS:
+        filename, sha, url = guest[key], guest[f'{key}_sha256'], guest_urls[key]
+        _need(url.startswith(DEB_ORIGIN) and url.rsplit('/', 1)[-1] == filename, f'invalid guest deb pin: {key}')
+        pins.append({'filename': filename, 'url': url, 'sha256': sha})
+    for pkg, entry in arm64_lock['debs'].items():
+        url, sha = entry['url'], entry['sha256']
+        filename = url.rsplit('/', 1)[-1]
+        _need(url.startswith(DEB_ORIGIN) and filename.endswith('.deb') and '/' not in filename, f'invalid deb pin: {pkg}')
+        pins.append({'filename': filename, 'url': url, 'sha256': sha})
+    _need(len(pins) == 11 and len({p['filename'] for p in pins}) == 11, f'expected 11 unique deb pins, got {len(pins)}')
+    return pins
+
+def validate_host(offline):
+    _need(sys.platform == 'linux' and platform.machine() == 'aarch64',
+          f'prepare-arm64-kit requires native Linux aarch64 (got {sys.platform} {platform.machine()})')
+    _need(sys.version_info >= (3, 12), f'Python 3.12+ required (got {platform.python_version()})')
+    uid, gid = os.getuid(), os.getgid()
+    _need(uid > 0 and gid > 0 and os.geteuid() == uid and os.getegid() == gid, 'must run as a non-root user')
+    missing = [p for p in REQUIRED_PROGS + (() if offline else ('git',)) if not shutil.which(p)]
+    _need(not missing, 'missing required host tools: ' + ', '.join(missing))
+
+def validate_paths(output_arg, offline_arg, repo=REPO):
+    _need(isinstance(output_arg, str) and bool(output_arg), '--output must be a non-empty path')
+    out_raw, repo_real = Path(output_arg), Path(repo).resolve(strict=True)
+    _need(not os.path.lexists(out_raw), f'--output must not already exist or be a symlink: {out_raw}')
+    out_resolved = out_raw.resolve(strict=False)
+    _need(not os.path.lexists(out_resolved), f'--output must not already exist or be a symlink: {out_resolved}')
+    _need(not _overlaps(out_resolved, repo_real), f'--output must be outside source repo: {out_resolved}')
+    if offline_arg is None:
+        return out_resolved, None
+    _need(isinstance(offline_arg, str) and bool(offline_arg), '--offline must be a non-empty directory path')
+    off_raw = Path(offline_arg)
+    try:
+        st = os.lstat(off_raw)
+    except OSError as exc:
+        raise ValueError(f'missing --offline directory: {off_raw}') from exc
+    _need(not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode), f'--offline must be a non-symlink directory: {off_raw}')
+    offline_dir = off_raw.resolve(strict=True)
+    _need(not _overlaps(out_resolved, offline_dir), f'--output must not overlap --offline: {out_resolved}')
+    return out_resolved, offline_dir
+
+def copy_verified_offline(src, dst, expected_sha, label):
+    try:
+        st = os.lstat(src)
+    except OSError as exc:
+        raise RuntimeError(f'missing offline {label}: {src}') from exc
+    _need(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode), f'offline {label} must be regular non-symlink: {src}', RuntimeError)
+    shutil.copyfile(src, dst)
+    actual = sha256_file(dst)
+    _need(actual == expected_sha, f'offline {label} digest mismatch for {src.name}: got {actual}, expected {expected_sha}', RuntimeError)
+    return dst
+
+def stage_debs(deb_pins, offline_dir, scratch, repo=REPO):
+    debs_dir = scratch / 'debs'
+    debs_dir.mkdir(mode=0o700)
+    if offline_dir is not None:
+        return [copy_verified_offline(offline_dir / p['filename'], debs_dir / p['filename'], p['sha256'], 'deb') for p in deb_pins]
+    host_env = runpy.run_path(str(Path(repo) / 'tools/build-support/host_env.py'))
+    no_cache, staged = scratch / 'no-cache', []
+    for pin in deb_pins:
+        dst = debs_dir / pin['filename']
+        try:
+            host_env['stage_file'](pin, no_cache, dst)
+        except SystemExit as exc:
+            reason = str(exc).partition('Supply the pinned input at')[0].strip()
+            detail = f': {reason}' if reason else ''
+            raise RuntimeError(f'failed to download/verify {pin["filename"]}{detail}; use --offline DIR with all pinned packages and source archives') from None
+        staged.append(dst)
+    return staged
+
+def stage_offline_archives(tools_lock, offline_dir, scratch):
+    archives_dir = scratch / 'archives'
+    archives_dir.mkdir(mode=0o700)
+    env_map = {}
+    for name in SOURCE_TOOLS:
+        pin = tools_lock[name]
+        filename = f'{name}-{pin["commit"][:8]}.tar.gz'
+        dst = copy_verified_offline(offline_dir / filename, archives_dir / filename, pin['archive_sha256'], 'source archive')
+        env_map[pin['archive_env']] = str(dst)
+    return env_map
+
+def resolve_under_root(root, rel_path, *, is_dir=False):
+    root_real = Path(root).resolve(strict=True)
+    candidate = root_real / rel_path
+    if candidate.is_symlink() and Path(os.readlink(candidate)).is_absolute():
+        raise RuntimeError(f'absolute symlink not allowed in extracted root: {rel_path}')
+    kind = 'directory' if is_dir else 'file'
+    try:
+        resolved = candidate.resolve(strict=True)
+        st = os.lstat(resolved)
+    except OSError as exc:
+        raise RuntimeError(f'extracted {kind} missing: {rel_path}') from exc
+    ok_type = stat.S_ISDIR(st.st_mode) if is_dir else stat.S_ISREG(st.st_mode)
+    _need(resolved.is_relative_to(root_real) and ok_type, f'extracted {kind} invalid or escapes root: {rel_path}', RuntimeError)
+    return resolved
+
+def unpack_and_extract(deb_paths, guest, scratch, stage, build_env):
+    root = scratch / 'root'
+    root.mkdir(mode=0o700)
+    for deb in deb_paths:
+        _run(['dpkg-deb', '-x', deb, root], build_env)
+    for rel_dir, names in (('usr/bin', EXTRACTED_BINS), ('usr/lib/aarch64-linux-gnu', EXTRACTED_LIBS)):
+        for name in names:
+            dst = stage / name
+            shutil.copyfile(resolve_under_root(root, f'{rel_dir}/{name}'), dst)
+            os.chmod(dst, 0o500 if name in EXEC_FILES else 0o400)
+    release = guest['release']
+    vmlinuz = resolve_under_root(root, f'boot/vmlinuz-{release}')
+    zboot_path, obj_copy = scratch / 'vmlinuz.zboot', scratch / 'vmlinuz.objcopy'
+    _run(['objcopy', '--dump-section', f'.linux={zboot_path}', vmlinuz, obj_copy], build_env)
+    zboot = zboot_path.read_bytes()
+    _need(len(zboot) >= 28 and zboot[:8] == b'MZ\x00\x00zimg' and zboot[24:28] == b'zstd',
+          'extracted kernel .linux section is not a valid zstd zboot image', RuntimeError)
+    offset, size = struct.unpack_from('<II', zboot, 8)
+    _need(offset > 0 and size > 0 and offset + size <= len(zboot), f'invalid zboot bounds: {offset}+{size}/{len(zboot)}', RuntimeError)
+    image_dst = stage / 'Image'
+    with image_dst.open('wb') as out:
+        _run(['zstd', '-d', '-q', '-c'], build_env, input=zboot[offset:offset + size], stdout=out)
+    os.chmod(image_dst, 0o400)
+    headers_dir = resolve_under_root(root, f'usr/src/linux-headers-{release}', is_dir=True)
+    resolve_under_root(root, f'usr/src/linux-headers-{release}/Makefile')
+    actual_cfg = sha256_file(resolve_under_root(root, f'usr/src/linux-headers-{release}/.config'))
+    _need(actual_cfg == guest['config_sha256'], f'headers .config mismatch: {actual_cfg} != {guest["config_sha256"]}', RuntimeError)
+    return headers_dir
+
+def build_apfs_artifacts(apfs_vm, release, headers_dir, offline_env, scratch, stage, build_env):
+    try:
+        with scoped_env({k: None for k in AMBIENT_ENV_KEYS} | offline_env):
+            tools = apfs_vm['Tools'](scratch / 'build', release=release)
+            progs_src, mod_src = tools.source('apfsprogs'), tools.source('linux-apfs-rw')
+    except apfs_vm['Failed'] as exc:
+        raise RuntimeError(str(exc)) from None
+    progs_commit = tools.lock['apfsprogs']['commit'][:8]
+    for tool in ('mkapfs', 'apfsck'):
+        _run(['make', '-s', '-C', progs_src / tool, 'CC=gcc', 'AR=ar',
+              f'CFLAGS=-O2 -ffile-prefix-map={tools.work}=.', 'LDFLAGS=-static', f'GIT_COMMIT={progs_commit}'], build_env)
+        dst = stage / tool
+        shutil.copyfile(progs_src / tool / tool, dst)
+        os.chmod(dst, 0o500)
+    (mod_src / 'version.h').write_text(f'#define GIT_COMMIT "{tools.lock["linux-apfs-rw"]["commit"][:8]}"\n', encoding='ascii')
+    # Bind extracted usr/src at /usr/src via bwrap: Kbuild embeds absolute header paths even with
+    # -ffile-prefix-map, which breaks pinned apfs.ko reproducibility. Match apfs_vm.Tools.module
+    # at most eight jobs to bound parallel Kbuild memory.
+    bwrap_env = {'PATH': '/usr/bin:/bin', 'HOME': '/tmp', 'LC_ALL': 'C'}
+    _run([
+        '/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--cap-drop', 'ALL', '--new-session', '--die-with-parent',
+        '--ro-bind', '/usr', '/usr', '--ro-bind', headers_dir.parent, '/usr/src',
+        '--ro-bind', '/etc/alternatives', '/etc/alternatives',
+        '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
+        '--tmpfs', '/tmp', '--proc', '/proc', '--dev', '/dev',
+        '--bind', tools.work, '/work', '--chdir', '/work', '--',
+        'make', '-s', '-C', f'/usr/src/linux-headers-{release}', f'M=/work/{mod_src.name}',
+        f'-j{min(8, os.cpu_count() or 1)}', 'KCFLAGS=-ffile-prefix-map=/work=.', 'modules',
+    ], bwrap_env, stdin=subprocess.DEVNULL)
+    ko_src, ko_dst = mod_src / 'apfs.ko', stage / 'apfs.ko'
+    _run(['strip', '--strip-debug', ko_src], build_env)
+    shutil.copyfile(ko_src, ko_dst)
+    os.chmod(ko_dst, 0o400)
+
+def verify_stage(stage, apfs_vm, scratch):
+    _need(stat.S_IMODE(os.lstat(stage).st_mode) == 0o700, f'staged kit dir mode must be 0700: {stage}', RuntimeError)
+    expected, actual = sorted(apfs_vm['ARM64_KIT_FILES']), sorted(p.name for p in stage.iterdir())
+    _need(actual == expected, f'staged kit inventory mismatch: got {actual}, expected {expected}', RuntimeError)
+    for name in expected:
+        st = os.lstat(stage / name)
+        _need(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode), f'staged entry must be regular non-symlink: {name}', RuntimeError)
+        want = 0o500 if name in EXEC_FILES else 0o400
+        _need(stat.S_IMODE(st.st_mode) == want, f'mode mismatch for {name}: {oct(stat.S_IMODE(st.st_mode))} != {oct(want)}', RuntimeError)
+    try:
+        apfs_vm['Arm64Tools'](scratch / 'verify', stage)
+    except apfs_vm['Failed'] as exc:
+        raise RuntimeError(str(exc)) from None
+
+def prepare_kit(output_arg, offline_arg=None, repo=REPO):
+    validate_host(offline_arg is not None)
+    out_resolved, offline_dir = validate_paths(output_arg, offline_arg, repo=repo)
+    repo = Path(repo)
+    arm64_lock = tomllib.loads((repo / 'pins/arm64-apfs.lock.toml').read_text(encoding='utf-8'))
+    tools_lock = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text(encoding='utf-8'))
+    apfs_vm = runpy.run_path(str(repo / 'image/apfs_vm.py'))
+    arm64_cli = runpy.run_path(str(repo / 'tools/build-support/arm64_cli.py'))
+    scratch = Path(tempfile.mkdtemp(prefix='arm64-kit-', dir='/tmp'))
+    stage, published = None, False
+    try:
+        build_env = clean_build_env(scratch)
+        deb_paths = stage_debs(load_deb_pins(arm64_lock), offline_dir, scratch, repo=repo)
+        offline_env = stage_offline_archives(tools_lock, offline_dir, scratch) if offline_dir is not None else {}
+        out_resolved.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix='.arm64-kit-stage-', dir=out_resolved.parent))
+        headers_dir = unpack_and_extract(deb_paths, arm64_lock['guest'], scratch, stage, build_env)
+        build_apfs_artifacts(apfs_vm, arm64_lock['guest']['release'], headers_dir, offline_env, scratch, stage, build_env)
+        verify_stage(stage, apfs_vm, scratch)
+        try:
+            arm64_cli['_rename_noreplace'](stage, out_resolved)
+        except OSError as exc:
+            raise RuntimeError(f'cannot publish {out_resolved} without clobbering: {exc}') from None
+        published = True
+        return out_resolved
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+        if not published and stage is not None and stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+
+def main(argv=None):
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(
+        prog='prepare-arm64-kit', epilog=HELP_EPILOG,
+        description='Prepare a verified offline AArch64 APFS kit directory (inputs/kit).',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument('--output', required=True, metavar='DIR', help='new private 0700 kit directory (outside repo)')
+    parser.add_argument('--offline', metavar='DIR', help='flat dir with all 11 pinned .debs and both source .tar.gz archives')
+    args = parser.parse_args(argv)
+    print(f'Prepared verified ARM64 APFS kit: {prepare_kit(args.output, args.offline)}')
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f'prepare-arm64-kit failed: {error}')

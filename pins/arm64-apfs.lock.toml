@@ -41,3 +41,18 @@ config_sha256 = "1e26ab952c3936690280aaa77da4eee1dc5f57348ffb7b1510748645c0d52e9
 "qemu-system-aarch64" = "b680f5d9866900882b0e62e13ff0624f3ee70608448fa69737a99ac70638c896"
 "setfattr" = "e5357aa21fd90810a664187e0f052e0abc82bce798f70d6cff7d50d83c8bb98e"
 "tar" = "ff0a339a3bb17840375a821c3ba3bfa8cd8d3361636198ce9b8f12c01b32b043"
+
+[guest_deb_urls]
+image_deb = "https://archive.ubuntu.com/ubuntu/pool/main/l/linux-signed/linux-image-7.0.0-56-generic_7.0.0-56.56_arm64.deb"
+common_headers_deb = "https://archive.ubuntu.com/ubuntu/pool/main/l/linux/linux-headers-7.0.0-56_7.0.0-56.56_all.deb"
+headers_deb = "https://archive.ubuntu.com/ubuntu/pool/main/l/linux/linux-headers-7.0.0-56-generic_7.0.0-56.56_arm64.deb"
+
+[debs]
+qemu-system-arm = { url = "https://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-arm_10.2.1+ds-1ubuntu3.4_arm64.deb", sha256 = "c8603382ea6fd55ecfafe5e565d9c7df89438422cdba1426f8169d51f0728bf6" }
+busybox-static = { url = "https://archive.ubuntu.com/ubuntu/pool/main/b/busybox/busybox-static_1.37.0-7ubuntu1_arm64.deb", sha256 = "fcf50794faf920455895d7ef103d1c54b9ebf7f18d2e52982dbf3903b7769592" }
+tar = { url = "https://archive.ubuntu.com/ubuntu/pool/main/t/tar/tar_1.35+dfsg-4ubuntu0.5_arm64.deb", sha256 = "b6e63d497b82a3d6d6d26d8627bd2d12aff4c6ac16543fd5db4b3d8881047155" }
+attr = { url = "https://archive.ubuntu.com/ubuntu/pool/main/a/attr/attr_2.5.2-4ubuntu0.1_arm64.deb", sha256 = "819f2ad27a6402f078c65bd08931694062f5d0ae74cab01c17ef577cd0edd464" }
+libc6 = { url = "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/libc6_2.43-2ubuntu2.9_arm64.deb", sha256 = "5377ebc8c8e8c70497d5becdae2544019caa44d37a95f0c1211d064fceb9408d" }
+libacl1 = { url = "https://archive.ubuntu.com/ubuntu/pool/main/a/acl/libacl1_2.3.2-2_arm64.deb", sha256 = "ac01c2baa155198aec7431e774c6101249969f0df444943fa2c9e6be63893e13" }
+libpcre2-8-0 = { url = "https://archive.ubuntu.com/ubuntu/pool/main/p/pcre2/libpcre2-8-0_10.46-1ubuntu0.1_arm64.deb", sha256 = "ea8b1bcdd9b045227f3a1252d1dc1ff1579cf5a32abb7d03988c74d5fcfa5df4" }
+libselinux1 = { url = "https://archive.ubuntu.com/ubuntu/pool/main/libs/libselinux/libselinux1_3.9-4build1_arm64.deb", sha256 = "7d9f767f51d35025fc8a1eefcf61a28d03f94540fd3a79904659d8b52806e627" }
