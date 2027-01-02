@@ -101,8 +101,8 @@ paths = ["drivers/board/piano/keyboard/", "drivers/common/irq/", "drivers/common
 run = '''
 kbd=drivers/board/piano/keyboard
 python3 drivers/soc/sensors/board-header.py boards/piano/board.toml "$OUT/PianoSensorsBoard.h"
-for test in keyboard_host cover_mt_host cover_hid_gestures_model_host keyboard_cover_churn_stress_host; do
-    c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$kbd" -I"$OUT" -Idrivers/common/include -Idrivers/common/irq -Idrivers/common/policy/Sm8750Policy -Idrivers/soc/sensors/Sm8750Sensors -Idrivers/soc/sensors/Sm8750Rotate "$kbd/tests/$test.cpp" -o "$OUT/$test"
+for test in keyboard_host cover_mt_host cover_hid_gestures_model_host keyboard_cover_churn_stress_host cover_auth_host; do
+    c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I"$kbd" -I"$OUT" -Idrivers/common/include -Idrivers/common/irq -Idrivers/common/policy/Sm8750Policy -Idrivers/soc/sensors/Sm8750Sensors -Idrivers/soc/sensors/Sm8750Rotate "$kbd/tests/$test.cpp" -o "$OUT/$test"
     if [ "$test" = keyboard_host ]; then "$OUT/$test" --no-firmware; else "$OUT/$test"; fi
 done
 '''
